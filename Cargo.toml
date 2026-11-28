@@ -1,0 +1,26 @@
+[package]
+name = "memory"
+version = "0.1.0"
+edition = "2021"
+description = "通用记忆库：一切皆记忆，记忆即文本，附件从属"
+
+[[bin]]
+name = "memory"
+path = "src/main.rs"
+
+[dependencies]
+rusqlite = { version = "0.32", features = ["bundled"] }
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+anyhow = "1"
+ureq = { version = "2", features = ["json"] }
+time = { version = "0.3", features = ["formatting", "parsing", "macros"] }
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

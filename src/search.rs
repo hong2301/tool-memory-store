@@ -1,0 +1,205 @@
+//! 检索：分词 + 权重 + 排序。
+//!
+//! 为什么不用 FTS5：
+//!   中文 2 字词（「偏好」「脚本」）在 trigram 分词器下查不到（要求 ≥3 字符），
+//!   在 unicode61 下整句又会被当做一个 token。
+//! 所以用「bigram 切分 + LIKE + 命中计数」：
+//!   记忆库量级（几千到几万条）完全够用，中英文都准。
+
+use crate::db::{days_since, Db, Memory};
+use anyhow::Result;
+
+/// 权重半衰期：30 天没访问，权重减半
+const HALF_LIFE_DAYS: f64 = 30.0;
+/// LIKE 预筛的候选上限（防止全表扫描太慢）
+const CANDIDATE_LIMIT: i64 = 500;
+
+#[derive(Debug, Clone)]
+pub struct SearchOptions {
+    pub top: usize,
+    pub min_score: f64,
+    /// 排除这些 id（会话已注入过的）
+    pub exclude: Vec<i64>,
+    pub tag: Option<String>,
+}
+
+impl Default for SearchOptions {
+    fn default() -> Self {
+        Self {
+            top: 5,
+            min_score: 0.0,
+            exclude: Vec::new(),
+            tag: None,
+        }
+    }
+}
+
+/// 分词：英文按词、中文按 2 字滑窗。
+pub fn tokenize(text: &str) -> Vec<String> {
+    let cleaned: String = text
+        .chars()
+        .map(|c| match c {
+            '"' | '\'' | '*' | '(' | ')' | ':' | '^' | '+' | '-' | '!' | '?' | '、' | '，' | '。'
+            | '；' | '：' | '！' | '？' => ' ',
+            _ => c,
+        })
+        .collect();
+
+    let mut out: Vec<String> = Vec::new();
+
+    // 英文 / 数字 / 路径片段（≥2 字符）
+    let mut buf = String::new();
+    for ch in cleaned.chars() {
+        if ch.is_ascii_alphanumeric() || ch == '_' || ch == '.' || ch == '/' {
+            buf.push(ch);
+        } else {
+            if buf.chars().count() >= 2 {
+                out.push(buf.to_lowercase());
+            }
+            buf.clear();
+        }
+    }
+    if buf.chars().count() >= 2 {
+        out.push(buf.to_lowercase());
+    }
+
+    // 中文：连续汉字串按 2 字滑窗
+    let mut cjk = String::new();
+    for ch in cleaned.chars() {
+        if is_cjk(ch) {
+            cjk.push(ch);
+        } else {
+            push_cjk_grams(&cjk, &mut out);
+            cjk.clear();
+        }
+    }
+    push_cjk_grams(&cjk, &mut out);
+
+    // 去重，保留顺序
+    let mut seen = std::collections::HashSet::new();
+    out.retain(|w| seen.insert(w.clone()));
+    out
+}
+
+fn is_cjk(c: char) -> bool {
+    matches!(c as u32, 0x4E00..=0x9FFF | 0x3400..=0x4DBF)
+}
+
+fn push_cjk_grams(s: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = s.chars().collect();
+    if chars.is_empty() {
+        return;
+    }
+    if chars.len() <= 2 {
+        out.push(chars.iter().collect());
+        return;
+    }
+    for i in 0..chars.len() - 1 {
+        out.push(chars[i..i + 2].iter().collect());
+    }
+}
+
+/// 单条记忆的权重。
+///
+/// `coverage` = 查询词被命中的比例（0~1）
+pub fn weight(importance: i64, access_count: i64, accessed_at: &str, coverage: f64) -> f64 {
+    let imp = importance.clamp(1, 5) as f64;
+    let decay = (-std::f64::consts::LN_2 * days_since(accessed_at) / HALF_LIFE_DAYS).exp();
+    let freq = 1.0 + (1.0 + access_count as f64).ln();
+    imp * decay * freq * coverage * 3.0
+}
+
+/// 检索。返回按权重降序排列的记忆（含 attachments）。
+pub fn search(db: &Db, query: &str, opts: &SearchOptions) -> Result<Vec<Memory>> {
+    let words = tokenize(query);
+    if words.is_empty() {
+        return Ok(Vec::new());
+    }
+
+    // LIKE 预筛：命中任意一个词就进候选
+    let where_clause = words
+        .iter()
+        .enumerate()
+        .map(|(i, _)| {
+            let n = i + 1;
+            format!("(content LIKE ?{n} OR COALESCE(tags,'') LIKE ?{n})")
+        })
+        .collect::<Vec<_>>()
+        .join(" OR ");
+    let sql = format!(
+        "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+           FROM memory
+          WHERE stale = 0 AND ({})
+          ORDER BY accessed_at DESC
+          LIMIT {}",
+        where_clause, CANDIDATE_LIMIT
+    );
+
+    let mut stmt = db.conn.prepare(&sql)?;
+    let params: Vec<String> = words.iter().map(|w| format!("%{}%", w)).collect();
+    let param_refs: Vec<&dyn rusqlite::ToSql> =
+        params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
+
+    let rows = stmt.query_map(param_refs.as_slice(), |r| {
+        Ok(Memory {
+            id: r.get(0)?,
+            content: r.get(1)?,
+            importance: r.get(2)?,
+            tags: r.get(3)?,
+            created_at: r.get(4)?,
+            accessed_at: r.get(5)?,
+            access_count: r.get(6)?,
+            from_episode: r.get(7)?,
+            attachments: Vec::new(),
+            score: None,
+        })
+    })?;
+
+    let exclude: std::collections::HashSet<i64> = opts.exclude.iter().copied().collect();
+    let mut hits: Vec<Memory> = Vec::new();
+
+    for row in rows {
+        let mut m = row?;
+        if exclude.contains(&m.id) {
+            continue;
+        }
+        if let Some(ref tag) = opts.tag {
+            let tags = m.tags.clone().unwrap_or_default();
+            if !tags.split(',').any(|t| t.trim() == tag.as_str()) {
+                continue;
+            }
+        }
+
+        let hay = format!("{} {}", m.content, m.tags.clone().unwrap_or_default()).to_lowercase();
+        let mut hit = 0usize;
+        for w in &words {
+            if hay.contains(w.as_str()) {
+                hit += 1;
+            }
+        }
+        if hit == 0 {
+            continue;
+        }
+        let coverage = hit as f64 / words.len() as f64;
+        let score = weight(m.importance, m.access_count, &m.accessed_at, coverage);
+        if score < opts.min_score {
+            continue;
+        }
+        m.score = Some(score);
+        hits.push(m);
+    }
+
+    hits.sort_by(|a, b| {
+        b.score
+            .partial_cmp(&a.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    hits.truncate(opts.top);
+
+    // 补 attachments
+    for m in &mut hits {
+        m.attachments = db.attachments_of(m.id)?;
+    }
+
+    Ok(hits)
+}

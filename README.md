@@ -1,0 +1,184 @@
+# memory
+
+通用记忆库。**一切皆记忆，记忆即文本，附件从属。**
+
+```
+data/
+├── memory.db          记忆、附件元数据、待整理素材
+└── blobs/ab/cd/...    附件原件（按 sha256 寻址，自动去重）
+```
+
+不依赖任何第三方服务，单二进制，任何程序都能通过 CLI 使用。
+
+## 快速开始
+
+```bash
+# 写一条
+memory add "这个项目的 API base 是 https://api.example.com" --tags api --importance 4
+
+# 给记忆挂附件（图片/音频/文件都行）
+memory attach 1 ./screenshot.png
+
+# 检索：给一句话，拿回权重最高的几条
+memory query "接口地址是多少" --plain
+
+# 看统计
+memory stats
+```
+
+数据默认落在 `./data`，也可以用 `--data <目录>` 或环境变量 `MEMORY_HOME` 指定。
+
+## 命令
+
+### 写
+
+```bash
+memory add <内容> [--tags a,b] [--importance 1-5] [--attach <文件>]...
+memory attach <id> <文件> [--kind image|audio|file|text|video]
+memory stage <文件|-> [--source <标签>]        # 存待整理素材，不进检索
+```
+
+`add` 是立即生效；`stage` 只是排队，等整理时才变成记忆。
+
+### 读
+
+```bash
+memory query <一句话> [--top 5] [--min-score 0] [--exclude 1,2,3] [--tag x] [--plain]
+memory get <id> [--text]
+memory list [--limit 20] [--tag x]
+memory stats
+```
+
+`--exclude` 用于会话内去重：把已经注入过的 id 排除掉，避免重复占上下文。
+默认输出 JSON；`--plain` 输出适合人看/直接塞给模型的纯文本。
+
+### 维护
+
+```bash
+memory forget <id>                      # 软删除，可恢复（stale=1）
+memory prune [--dry-run] [--verbose]    # 合并重复 / 降权陈旧 / 提升高频 / 清理
+memory consolidate [--dry-run] [--verbose]   # 提炼 episode → memory（要模型）
+memory export <file.jsonl>
+memory import <file.jsonl>
+```
+
+## 权重
+
+```
+score = importance
+      × exp(-days_since_accessed / 30)     # 30 天半衰
+      × (1 + ln(1 + access_count))          # 被反复命中的靠前
+      × 查询词覆盖率                          # 命中词数 / 总词数
+      × 3
+```
+
+`importance` 1~5，写入时指定；`prune` 会根据使用情况自动调整。
+
+## 检索怎么分词
+
+中文按 **2 字滑窗**、英文按词，然后用 LIKE 匹配 + 命中计数排序。
+
+不用 FTS5 的原因：trigram 分词器要求 ≥3 字符，中文 2 字词（「偏好」「脚本」）查不到；
+unicode61 又会把整句中文当一个 token。LIKE + bigram 在几千到几万条量级下又快又准。
+
+## 整理机制：懒触发
+
+**没有守护进程，没有 cron。**
+
+任何 `memory` 命令启动时都会做一次极轻的检查：
+
+```
+有 pending episode 吗？        没有 → 什么都不做
+今天已经整理过吗？            是   → 什么都不做
+1 小时内失败过吗？            是   → 什么都不做
+有别的进程在整理吗？          有   → 什么都不做
+否则 → spawn 一个 detached 子进程跑整理，父进程立即返回
+```
+
+所以：白天正常用，第二天第一次调用时自动把攒下的素材整理掉。
+`query` 的检查放在**输出之后**，不影响读取结果。
+
+## 整理用什么模型
+
+任意 OpenAI 兼容的 `/chat/completions` 接口。
+
+```bash
+export MEMORY_API_BASE=https://open.bigmodel.cn/api/paas/v4   # 默认值
+export MEMORY_API_KEYS=key1,key2,key3                          # 多 key 轮换，减少限流
+export MEMORY_MODEL=glm-4-flash-250414                         # 默认值
+```
+
+- 单 key 用 `MEMORY_API_KEY` 或 `GLM_API_KEY`
+- 429 / 5xx 自动换 key 重试 3 次（退避 2s、4s）
+- 401 / 403 不重试（余额或鉴权问题）
+
+整理任务很轻：从一段文本里抽出「确定性的事实/决定/偏好」，小模型足够，不需要强模型。
+
+## 扩展开发
+
+核心库只负责存取。**注入、触发时机、UI 这些属于适配层**，放在 `adapters/` 下按需实现。
+
+```
+adapters/
+├── pi/            pi 扩展：before_agent_start 注入 + memory_add/memory_search 工具
+├── mcp/           MCP server：给任何支持 MCP 的客户端
+└── ...
+```
+
+适配层需要处理的典型问题：
+
+| 问题 | 做法 |
+|---|---|
+| 会话内重复注入 | 维护 `Set<injected_id>`，query 时用 `--exclude` |
+| compaction 之后记忆丢了 | 监听压缩事件，清空 `injected_id` |
+| 用户明确说"记住这个" | 直接调 `memory add`，不走 stage |
+| 会话结束 | `memory stage <会话文件>`，交给懒触发整理 |
+
+## 数据结构
+
+```sql
+episode(id, content, source, status, created_at, consolidated_at)
+    -- 待整理素材。status: pending | consolidated | skipped
+
+memory(id, content, importance, tags, created_at, accessed_at,
+       access_count, from_episode, stale)
+    -- 唯一可检索的东西
+
+attachment(id, memory_id, kind, path, mime, size, sha256, created_at)
+    -- 附件，从属于 memory，本身不参与检索
+
+meta(key, value)
+    -- schema_version / last_consolidated_at / last_attempt_at / last_error
+
+consolidate_lock(pid, started_at)
+    -- 整理互斥锁
+```
+
+附件只存原文件，不做 OCR / 转写 / 特征提取——**理解内容是模型的事**。
+多模态模型可以直接读 `data/blobs/...` 里的路径。
+
+## 构建
+
+```bash
+cargo build --release
+```
+
+Windows + GNU toolchain 需要 MinGW 的 `gcc` 和 `dlltool`（`rusqlite` 的 bundled 特性要编译 SQLite C 源码）。
+本机放在 `~/.local/mingw64/bin`，编译前加进 PATH：
+
+```bash
+export PATH="$HOME/.local/mingw64/bin:$PATH"
+export CARGO_TARGET_DIR="$HOME/.cargo-target/memory-store"   # 仓库在共享盘时，target 放本地
+cargo build --release
+```
+
+## 设计取舍
+
+| 决定 | 理由 |
+|---|---|
+| 一切皆文本 | 检索只有一条路径，模型能力升级不用改库 |
+| 附件不解包 | OCR/转写/embedding 都是模型的事，库变简单 |
+| 懒触发整理 | 不要守护进程；用户无感 |
+| LIKE + bigram | 中文 2 字词可查；几万条量级够快 |
+| 软删除 | 误删可恢复 |
+| 单二进制 | 目标机器不用装任何运行时 |

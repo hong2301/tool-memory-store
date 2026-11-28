@@ -1,0 +1,388 @@
+//! memory —— 通用记忆库
+//!
+//! 一切皆记忆，记忆即文本，附件从属。
+
+mod blob;
+mod consolidate;
+mod db;
+mod maintain;
+mod search;
+
+use anyhow::{anyhow, Result};
+use clap::{Parser, Subcommand};
+use std::path::PathBuf;
+
+use db::{now_iso, Db};
+use search::{search, SearchOptions};
+
+#[derive(Parser)]
+#[command(name = "memory", version, about = "通用记忆库：一切皆记忆，记忆即文本")]
+struct Cli {
+    /// 数据目录（默认 $MEMORY_HOME 或 ./data）
+    #[arg(long, global = true, env = "MEMORY_HOME")]
+    data: Option<String>,
+
+    #[command(subcommand)]
+    cmd: Cmd,
+}
+
+#[derive(Subcommand)]
+enum Cmd {
+    /// 写入一条记忆
+    Add {
+        content: String,
+        #[arg(long)]
+        tags: Option<String>,
+        #[arg(long, default_value_t = 3)]
+        importance: i64,
+        /// 同时挂上附件（可多次）
+        #[arg(long = "attach")]
+        attach: Vec<String>,
+    },
+    /// 检索：给一句话，返回权重最高的几条
+    Query {
+        text: String,
+        #[arg(long, default_value_t = 5)]
+        top: usize,
+        #[arg(long, default_value_t = 0.0)]
+        min_score: f64,
+        /// 排除这些 id（逗号分隔），用于会话已注入去重
+        #[arg(long)]
+        exclude: Option<String>,
+        #[arg(long)]
+        tag: Option<String>,
+        /// 纯文本输出（默认 JSON）
+        #[arg(long)]
+        plain: bool,
+    },
+    /// 取一条完整记忆（含附件）
+    Get {
+        id: i64,
+        #[arg(long)]
+        text: bool,
+    },
+    /// 列最近的记忆
+    List {
+        #[arg(long, default_value_t = 20)]
+        limit: i64,
+        #[arg(long)]
+        tag: Option<String>,
+    },
+    /// 给某条记忆挂附件
+    Attach {
+        id: i64,
+        file: String,
+        #[arg(long)]
+        kind: Option<String>,
+    },
+    /// 软删除（不物理删，可恢复）
+    Forget { id: i64 },
+    /// 统计
+    Stats,
+    /// 存入待整理素材（不进检索）
+    Stage {
+        /// 文件路径，- 表示 stdin
+        file: String,
+        #[arg(long)]
+        source: Option<String>,
+    },
+    /// 整理：episode → memory（需要模型）
+    Consolidate {
+        #[arg(long)]
+        all: bool,
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// 库自身的维护（不需要模型）
+    Prune {
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        verbose: bool,
+    },
+    /// 导出 JSONL
+    Export { file: String },
+    /// 从 JSONL 导入
+    Import { file: String },
+
+    /// 内部：后台整理入口（不列在 help 里）
+    #[command(hide = true)]
+    #[command(name = "_consolidate_bg")]
+    ConsolidateBg,
+}
+
+fn data_dir(cli: &Cli) -> PathBuf {
+    match &cli.data {
+        Some(d) => PathBuf::from(d),
+        None => {
+            let env = std::env::var("MEMORY_HOME").ok();
+            match env {
+                Some(d) => PathBuf::from(d),
+                None => PathBuf::from("data"),
+            }
+        }
+    }
+}
+
+fn main() {
+    if let Err(e) = run() {
+        eprintln!("错误：{e}");
+        std::process::exit(1);
+    }
+}
+
+fn run() -> Result<()> {
+    let cli = Cli::parse();
+    let dir = data_dir(&cli);
+    let db = Db::open(&dir)?;
+
+    match cli.cmd {
+        Cmd::Add {
+            content,
+            tags,
+            importance,
+            attach,
+        } => {
+            let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 5), None)?;
+            for f in &attach {
+                link_attachment(&db, id, f, None)?;
+            }
+            println!("{}", serde_json::json!({"id": id, "ok": true}));
+        }
+
+        Cmd::Query {
+            text,
+            top,
+            min_score,
+            exclude,
+            tag,
+            plain,
+        } => {
+            let exclude_ids: Vec<i64> = exclude
+                .as_deref()
+                .map(|s| {
+                    s.split(',')
+                        .filter_map(|x| x.trim().parse::<i64>().ok())
+                        .collect()
+                })
+                .unwrap_or_default();
+            let opts = SearchOptions {
+                top,
+                min_score,
+                exclude: exclude_ids,
+                tag,
+            };
+            let hits = search(&db, &text, &opts)?;
+            db.memory_touch(&hits.iter().map(|m| m.id).collect::<Vec<_>>())?;
+
+            if plain {
+                if hits.is_empty() {
+                    println!("（无相关记忆）");
+                } else {
+                    for m in &hits {
+                        let tags = m.tags.as_deref().unwrap_or("");
+                        println!("[#{} {:.1}分{}] {}", m.id, m.score.unwrap_or(0.0),
+                            if tags.is_empty() { String::new() } else { format!(" {}", tags) },
+                            m.content);
+                        for a in &m.attachments {
+                            println!("    {} {}", a.kind, a.path);
+                        }
+                    }
+                }
+            } else {
+                println!("{}", serde_json::to_string_pretty(&hits)?);
+            }
+            // 输出之后才检查是否要整理（零打扰）
+            consolidate::maybe_trigger(&db, &dir);
+        }
+
+        Cmd::Get { id, text: plain } => match db.memory_get(id)? {
+            Some(m) => {
+                if plain {
+                    println!("#{} [{}] {}", m.id, m.importance, m.content);
+                    for a in &m.attachments {
+                        println!("  {} {} ({} B)", a.kind, a.path, a.size.unwrap_or(0));
+                    }
+                } else {
+                    println!("{}", serde_json::to_string_pretty(&m)?);
+                }
+            }
+            None => {
+                eprintln!("没有 #{}（或已标记 stale）", id);
+                std::process::exit(2);
+            }
+        },
+
+        Cmd::List { limit, tag } => {
+            let items = db.memory_list(limit, tag.as_deref())?;
+            for m in &items {
+                let tags = m.tags.as_deref().unwrap_or("");
+                println!(
+                    "#{:<5} [{}] {}{}",
+                    m.id,
+                    m.importance,
+                    m.content,
+                    if tags.is_empty() { String::new() } else { format!("  ({})", tags) }
+                );
+            }
+            println!("--- 共 {} 条", items.len());
+        }
+
+        Cmd::Attach { id, file, kind } => {
+            if db.memory_get(id)?.is_none() {
+                return Err(anyhow!("没有 #{}", id));
+            }
+            let aid = link_attachment(&db, id, &file, kind.as_deref())?;
+            println!("{}", serde_json::json!({"attachment_id": aid, "ok": true}));
+        }
+
+        Cmd::Forget { id } => {
+            let ok = db.memory_forget(id)?;
+            println!("{}", serde_json::json!({"forgotten": ok, "id": id}));
+            if !ok {
+                std::process::exit(2);
+            }
+        }
+
+        Cmd::Stats => {
+            println!("{}", serde_json::to_string_pretty(&db.stats()?)?);
+            consolidate::maybe_trigger(&db, &dir);
+        }
+
+        Cmd::Stage { file, source } => {
+            let content = if file == "-" {
+                use std::io::Read;
+                let mut s = String::new();
+                std::io::stdin().read_to_string(&mut s)?;
+                s
+            } else {
+                std::fs::read_to_string(&file)
+                    .map_err(|e| anyhow!("读不了 {}：{e}", file))?
+            };
+            if content.trim().is_empty() {
+                return Err(anyhow!("内容为空，没有东西可存"));
+            }
+            let id = db.episode_add(&content, source.as_deref())?;
+            println!("{}", serde_json::json!({"episode_id": id, "ok": true}));
+            consolidate::maybe_trigger(&db, &dir);
+        }
+
+        Cmd::Consolidate {
+            all,
+            dry_run,
+            verbose,
+        } => {
+            let cfg = consolidate::LlmConfig::from_env()?;
+            if dry_run {
+                let eps = db.episode_pending(if all { 1000 } else { 20 })?;
+                println!("待整理 episode：{} 条", eps.len());
+                for e in &eps {
+                    println!(
+                        "  #{} [{}] {} 字",
+                        e.id,
+                        e.source.as_deref().unwrap_or("-"),
+                        e.content.chars().count()
+                    );
+                }
+                return Ok(());
+            }
+            let pid = std::process::id();
+            if !db.lock_acquire(pid)? {
+                return Err(anyhow!("另一个整理进程正在跑"));
+            }
+            let result = consolidate::run(&db, &cfg, verbose);
+            let _ = db.lock_release(pid);
+            let n = result?;
+            println!("{}", serde_json::json!({"written": n, "ok": true}));
+        }
+
+        Cmd::ConsolidateBg => {
+            let pid = std::process::id();
+            if !db.lock_acquire(pid)? {
+                return Ok(());
+            }
+            let cfg = match consolidate::LlmConfig::from_env() {
+                Ok(c) => c,
+                Err(e) => {
+                    let _ = db.meta_set("last_attempt_at", &now_iso());
+                    let _ = db.meta_set("last_error", &format!("{e}"));
+                    let _ = db.lock_release(pid);
+                    return Ok(());
+                }
+            };
+            let r = consolidate::run(&db, &cfg, false);
+            let _ = db.lock_release(pid);
+            r?;
+        }
+
+        Cmd::Prune { dry_run, verbose } => {
+            let opts = maintain::PruneOptions {
+                dry_run,
+                ..Default::default()
+            };
+            let r = maintain::run(&db, &opts, verbose)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "merged": r.merged,
+                    "demoted": r.demoted,
+                    "promoted": r.promoted,
+                    "staled": r.staled,
+                    "dry_run": dry_run,
+                })
+            );
+        }
+
+        Cmd::Export { file } => {
+            let items = db.memory_list(1_000_000, None)?;
+            let mut out = String::new();
+            for m in &items {
+                out.push_str(&serde_json::to_string(m)?);
+                out.push('\n');
+            }
+            std::fs::write(&file, out)?;
+            println!("{}", serde_json::json!({"exported": items.len(), "file": file}));
+        }
+
+        Cmd::Import { file } => {
+            let text = std::fs::read_to_string(&file)?;
+            let mut n = 0usize;
+            for line in text.lines() {
+                let line = line.trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let v: serde_json::Value = match serde_json::from_str(line) {
+                    Ok(v) => v,
+                    Err(_) => continue,
+                };
+                let content = v["content"].as_str().unwrap_or("").to_string();
+                if content.is_empty() {
+                    continue;
+                }
+                if db.memory_find_same(&content)?.is_some() {
+                    continue;
+                }
+                let imp = v["importance"].as_i64().unwrap_or(3).clamp(1, 5);
+                let tags = v["tags"].as_str();
+                db.memory_add(&content, tags, imp, None)?;
+                n += 1;
+            }
+            println!("{}", serde_json::json!({"imported": n}));
+        }
+    }
+
+    Ok(())
+}
+
+fn link_attachment(db: &Db, memory_id: i64, file: &str, kind_override: Option<&str>) -> Result<i64> {
+    let src = PathBuf::from(file);
+    let (rel, hash, size) = blob::store(&db.blobs_dir(), &src)?;
+    let mime = blob::mime_of(&src);
+    let kind = kind_override
+        .map(|s| s.to_string())
+        .unwrap_or_else(|| blob::kind_of(&src, mime).to_string());
+    db.attachment_add(memory_id, &kind, &rel, mime, Some(size), Some(&hash))
+}

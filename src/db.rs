@@ -1,0 +1,497 @@
+//! 存储层：schema、CRUD、meta。
+//!
+//! 设计原则：
+//! - 一切皆记忆，记忆即文本。`memory.content` 是唯一可检索的东西。
+//! - 附件（图片/音频/文件）从属于某条记忆，本身不参与检索。
+//! - `episode` 是待整理的原料，整理后提炼成 `memory`。
+
+use anyhow::{anyhow, Result};
+use rusqlite::{params, Connection, OptionalExtension};
+use serde::{Deserialize, Serialize};
+use std::path::{Path, PathBuf};
+
+pub const SCHEMA_VERSION: &str = "1";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Memory {
+    pub id: i64,
+    pub content: String,
+    pub importance: i64,
+    pub tags: Option<String>,
+    pub created_at: String,
+    pub accessed_at: String,
+    pub access_count: i64,
+    pub from_episode: Option<i64>,
+    #[serde(skip_serializing_if = "Vec::is_empty", default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub score: Option<f64>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Attachment {
+    pub id: i64,
+    pub memory_id: i64,
+    pub kind: String,
+    pub path: String,
+    pub mime: Option<String>,
+    pub size: Option<i64>,
+    pub sha256: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct Episode {
+    pub id: i64,
+    pub content: String,
+    pub source: Option<String>,
+    pub status: String,
+    pub created_at: String,
+    pub consolidated_at: Option<String>,
+}
+
+pub struct Db {
+    pub conn: Connection,
+    /// 数据目录（含 memory.db 和 blobs/）
+    pub root: PathBuf,
+}
+
+impl Db {
+    /// 打开（或初始化）数据目录。`root` 不存在就创建。
+    pub fn open(root: &Path) -> Result<Self> {
+        std::fs::create_dir_all(root)?;
+        let file = root.join("memory.db");
+        let conn = Connection::open(&file)?;
+        conn.pragma_update(None, "journal_mode", "WAL")?;
+        conn.pragma_update(None, "synchronous", "NORMAL")?;
+        conn.pragma_update(None, "foreign_keys", "ON")?;
+
+        conn.execute_batch(
+            r#"
+            CREATE TABLE IF NOT EXISTS episode (
+              id              INTEGER PRIMARY KEY AUTOINCREMENT,
+              content         TEXT NOT NULL,
+              source          TEXT,
+              status          TEXT NOT NULL DEFAULT 'pending',
+              created_at      TEXT NOT NULL,
+              consolidated_at TEXT
+            );
+
+            CREATE TABLE IF NOT EXISTS memory (
+              id            INTEGER PRIMARY KEY AUTOINCREMENT,
+              content       TEXT    NOT NULL,
+              importance    INTEGER NOT NULL DEFAULT 3,
+              tags          TEXT,
+              created_at    TEXT    NOT NULL,
+              accessed_at   TEXT    NOT NULL,
+              access_count  INTEGER NOT NULL DEFAULT 0,
+              from_episode  INTEGER,
+              stale         INTEGER NOT NULL DEFAULT 0
+            );
+            CREATE INDEX IF NOT EXISTS idx_mem_accessed ON memory(accessed_at);
+            CREATE INDEX IF NOT EXISTS idx_mem_stale    ON memory(stale);
+
+            CREATE TABLE IF NOT EXISTS attachment (
+              id         INTEGER PRIMARY KEY AUTOINCREMENT,
+              memory_id  INTEGER NOT NULL REFERENCES memory(id) ON DELETE CASCADE,
+              kind       TEXT    NOT NULL,
+              path       TEXT    NOT NULL,
+              mime       TEXT,
+              size       INTEGER,
+              sha256     TEXT,
+              created_at TEXT    NOT NULL
+            );
+            CREATE INDEX IF NOT EXISTS idx_att_memory ON attachment(memory_id);
+
+            CREATE TABLE IF NOT EXISTS meta (
+              key   TEXT PRIMARY KEY,
+              value TEXT
+            );
+
+            -- 整理锁：一行代表一个正在跑的整理进程
+            CREATE TABLE IF NOT EXISTS consolidate_lock (
+              pid        INTEGER PRIMARY KEY,
+              started_at TEXT NOT NULL
+            );
+            "#,
+        )?;
+
+        let db = Db {
+            conn,
+            root: root.to_path_buf(),
+        };
+        db.meta_set_once("schema_version", SCHEMA_VERSION)?;
+        Ok(db)
+    }
+
+    // ── meta ────────────────────────────────────────────────────────────
+
+    pub fn meta_get(&self, key: &str) -> Option<String> {
+        self.conn
+            .query_row("SELECT value FROM meta WHERE key = ?", params![key], |r| {
+                r.get::<_, String>(0)
+            })
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn meta_set(&self, key: &str, value: &str) -> Result<()> {
+        self.conn.execute(
+            "INSERT INTO meta(key, value) VALUES (?1, ?2)
+             ON CONFLICT(key) DO UPDATE SET value = excluded.value",
+            params![key, value],
+        )?;
+        Ok(())
+    }
+
+    fn meta_set_once(&self, key: &str, value: &str) -> Result<()> {
+        if self.meta_get(key).is_none() {
+            self.meta_set(key, value)?;
+        }
+        Ok(())
+    }
+
+    // ── memory ──────────────────────────────────────────────────────────
+
+    pub fn memory_add(
+        &self,
+        content: &str,
+        tags: Option<&str>,
+        importance: i64,
+        from_episode: Option<i64>,
+    ) -> Result<i64> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO memory(content, importance, tags, created_at, accessed_at, from_episode)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
+            params![content, importance, tags, now, from_episode],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn memory_get(&self, id: i64) -> Result<Option<Memory>> {
+        let mut m = self
+            .conn
+            .query_row(
+                "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                   FROM memory WHERE id = ? AND stale = 0",
+                params![id],
+                row_to_memory,
+            )
+            .optional()?;
+        if let Some(ref mut mem) = m {
+            mem.attachments = self.attachments_of(id)?;
+        }
+        Ok(m)
+    }
+
+    pub fn memory_list(&self, limit: i64, tag: Option<&str>) -> Result<Vec<Memory>> {
+        let mut out = Vec::new();
+        match tag {
+            Some(t) => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                       FROM memory
+                      WHERE stale = 0 AND (',' || COALESCE(tags,'') || ',') LIKE ?
+                      ORDER BY created_at DESC LIMIT ?",
+                )?;
+                let rows = stmt.query_map(params![format!("%,{}%", t), limit], row_to_memory)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+            None => {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                       FROM memory WHERE stale = 0 ORDER BY created_at DESC LIMIT ?",
+                )?;
+                let rows = stmt.query_map(params![limit], row_to_memory)?;
+                for r in rows {
+                    out.push(r?);
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    pub fn memory_forget(&self, id: i64) -> Result<bool> {
+        let n = self
+            .conn
+            .execute("UPDATE memory SET stale = 1 WHERE id = ? AND stale = 0", params![id])?;
+        Ok(n > 0)
+    }
+
+    /// 命中后累加访问次数、刷新 accessed_at（用于权重排序）。
+    pub fn memory_touch(&self, ids: &[i64]) -> Result<()> {
+        if ids.is_empty() {
+            return Ok(());
+        }
+        let now = now_iso();
+        let tx = self.conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare(
+                "UPDATE memory SET accessed_at = ?1, access_count = access_count + 1 WHERE id = ?2",
+            )?;
+            for id in ids {
+                stmt.execute(params![now, id])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// 找一条内容完全相同（trim 后）的未标记记忆，用于整理时去重。
+    pub fn memory_find_same(&self, content: &str) -> Result<Option<i64>> {
+        Ok(self
+            .conn
+            .query_row(
+                "SELECT id FROM memory WHERE stale = 0 AND TRIM(content) = TRIM(?)",
+                params![content],
+                |r| r.get::<_, i64>(0),
+            )
+            .optional()?)
+    }
+
+    pub fn memory_bump_importance(&self, id: i64, delta: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET importance = MAX(1, MIN(5, importance + ?1)) WHERE id = ?2",
+            params![delta, id],
+        )?;
+        Ok(())
+    }
+
+    // ── attachment ──────────────────────────────────────────────────────
+
+    pub fn attachment_add(
+        &self,
+        memory_id: i64,
+        kind: &str,
+        path: &str,
+        mime: Option<&str>,
+        size: Option<i64>,
+        sha256: Option<&str>,
+    ) -> Result<i64> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO attachment(memory_id, kind, path, mime, size, sha256, created_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+            params![memory_id, kind, path, mime, size, sha256, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn attachments_of(&self, memory_id: i64) -> Result<Vec<Attachment>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, memory_id, kind, path, mime, size, sha256
+               FROM attachment WHERE memory_id = ? ORDER BY id",
+        )?;
+        let rows = stmt.query_map(params![memory_id], |r| {
+            Ok(Attachment {
+                id: r.get(0)?,
+                memory_id: r.get(1)?,
+                kind: r.get(2)?,
+                path: r.get(3)?,
+                mime: r.get(4)?,
+                size: r.get(5)?,
+                sha256: r.get(6)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    // ── episode ─────────────────────────────────────────────────────────
+
+    pub fn episode_add(&self, content: &str, source: Option<&str>) -> Result<i64> {
+        let now = now_iso();
+        self.conn.execute(
+            "INSERT INTO episode(content, source, status, created_at) VALUES (?1, ?2, 'pending', ?3)",
+            params![content, source, now],
+        )?;
+        Ok(self.conn.last_insert_rowid())
+    }
+
+    pub fn episode_pending(&self, limit: i64) -> Result<Vec<Episode>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content, source, status, created_at, consolidated_at
+               FROM episode WHERE status = 'pending' ORDER BY id LIMIT ?",
+        )?;
+        let rows = stmt.query_map(params![limit], |r| {
+            Ok(Episode {
+                id: r.get(0)?,
+                content: r.get(1)?,
+                source: r.get(2)?,
+                status: r.get(3)?,
+                created_at: r.get(4)?,
+                consolidated_at: r.get(5)?,
+            })
+        })?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    pub fn episode_mark(&self, id: i64, status: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE episode SET status = ?1, consolidated_at = ?2 WHERE id = ?3",
+            params![status, now_iso(), id],
+        )?;
+        Ok(())
+    }
+
+    pub fn pending_count(&self) -> Result<i64> {
+        Ok(self
+            .conn
+            .query_row("SELECT COUNT(*) FROM episode WHERE status = 'pending'", [], |r| {
+                r.get(0)
+            })?)
+    }
+
+    // ── 统计 ────────────────────────────────────────────────────────────
+
+    pub fn stats(&self) -> Result<serde_json::Value> {
+        let mem: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory WHERE stale = 0",
+            [],
+            |r| r.get(0),
+        )?;
+        let stale: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory WHERE stale = 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let att: i64 = self.conn.query_row("SELECT COUNT(*) FROM attachment", [], |r| r.get(0))?;
+        let ep_pending = self.pending_count()?;
+        let ep_done: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM episode WHERE status = 'consolidated'",
+            [],
+            |r| r.get(0),
+        )?;
+        let by_kind: serde_json::Value = {
+            let mut stmt = self
+                .conn
+                .prepare("SELECT kind, COUNT(*) FROM attachment GROUP BY kind")?;
+            let mut map = serde_json::Map::new();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, serde_json::json!(v));
+            }
+            serde_json::Value::Object(map)
+        };
+        Ok(serde_json::json!({
+            "data_dir": self.root.display().to_string(),
+            "db": self.root.join("memory.db").display().to_string(),
+            "schema_version": self.meta_get("schema_version"),
+            "memories": mem,
+            "stale_memories": stale,
+            "attachments": att,
+            "attachments_by_kind": by_kind,
+            "episodes_pending": ep_pending,
+            "episodes_consolidated": ep_done,
+            "last_consolidated_at": self.meta_get("last_consolidated_at"),
+            "last_attempt_at": self.meta_get("last_attempt_at"),
+            "last_error": self.meta_get("last_error"),
+        }))
+    }
+
+    // ── 整理锁 ──────────────────────────────────────────────────────────
+
+    /// 抢整理锁。抢到返回 true。
+    pub fn lock_acquire(&self, pid: u32) -> Result<bool> {
+        // 先清掉失效的锁（进程已经不在 / 超过 30 分钟）
+        self.lock_reap()?;
+        let r = self.conn.execute(
+            "INSERT OR IGNORE INTO consolidate_lock(pid, started_at) VALUES (?1, ?2)",
+            params![pid as i64, now_iso()],
+        )?;
+        Ok(r == 1)
+    }
+
+    pub fn lock_release(&self, pid: u32) -> Result<()> {
+        self.conn
+            .execute("DELETE FROM consolidate_lock WHERE pid = ?1", params![pid as i64])?;
+        Ok(())
+    }
+
+    fn lock_reap(&self) -> Result<()> {
+        let cutoff = crate::db::now_iso_minus_minutes(30);
+        self.conn.execute(
+            "DELETE FROM consolidate_lock WHERE started_at < ?1",
+            params![cutoff],
+        )?;
+        Ok(())
+    }
+
+    pub fn lock_held(&self) -> Result<bool> {
+        let n: i64 = self
+            .conn
+            .query_row("SELECT COUNT(*) FROM consolidate_lock", [], |r| r.get(0))?;
+        Ok(n > 0)
+    }
+
+    // ── 路径 ────────────────────────────────────────────────────────────
+
+    pub fn blobs_dir(&self) -> PathBuf {
+        self.root.join("blobs")
+    }
+}
+
+fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
+    Ok(Memory {
+        id: r.get(0)?,
+        content: r.get(1)?,
+        importance: r.get(2)?,
+        tags: r.get(3)?,
+        created_at: r.get(4)?,
+        accessed_at: r.get(5)?,
+        access_count: r.get(6)?,
+        from_episode: r.get(7)?,
+        attachments: Vec::new(),
+        score: None,
+    })
+}
+
+pub fn now_iso() -> String {
+    time::OffsetDateTime::now_utc()
+        .format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+pub fn now_iso_minus_minutes(minutes: i64) -> String {
+    let t = time::OffsetDateTime::now_utc() - time::Duration::minutes(minutes);
+    t.format(&time::format_description::well_known::Rfc3339)
+        .unwrap_or_else(|_| "1970-01-01T00:00:00Z".into())
+}
+
+/// 解析 RFC3339 → OffsetDateTime，失败时返回纪元。
+pub fn parse_iso(s: &str) -> time::OffsetDateTime {
+    time::OffsetDateTime::parse(s, &time::format_description::well_known::Rfc3339)
+        .unwrap_or(time::OffsetDateTime::UNIX_EPOCH)
+}
+
+/// 两个时间是否同一天（UTC）。
+pub fn same_utc_day(a: &str, b: &str) -> bool {
+    let (x, y) = (parse_iso(a), parse_iso(b));
+    x.date() == y.date()
+}
+
+/// 距今天数（可以带小数）。
+pub fn days_since(iso: &str) -> f64 {
+    let then = parse_iso(iso);
+    let now = time::OffsetDateTime::now_utc();
+    (now - then).as_seconds_f64() / 86_400.0
+}
+
+pub fn require_db_path(root: &Path) -> Result<PathBuf> {
+    let p = root.join("memory.db");
+    if !p.exists() {
+        return Err(anyhow!("{} 不存在，先跑一次 memory add 或 memory init", p.display()));
+    }
+    Ok(p)
+}
