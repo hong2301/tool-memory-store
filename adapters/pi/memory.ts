@@ -1,0 +1,195 @@
+/**
+ * pi 适配层：把「通用记忆库」接进 pi。
+ *
+ * 只做四件事：
+ *   1. 每轮用用户输入检索记忆，注入成一条 custom message
+ *   2. 会话内去重：已注入的 id 用 --exclude 排掉
+ *   3. compaction 之后清空去重集合（上下文丢了，记忆得重新注入）
+ *   4. 注册 memory_add / memory_search 工具，让模型主动读写
+ *
+ * 启用条件（opt-in，零打扰）：
+ *   当前 cwd 下存在 `.pi/memory/memory.db`，或者设了 MEMORY_HOME。
+ *   没有库 → 一个 hook 都不注册，不影响任何行为。
+ *
+ * 环境变量：
+ *   MEMORY_BIN     memory 可执行文件路径（默认找 <数据目录>/memory.exe，再退回 PATH）
+ *   MEMORY_HOME    数据目录（默认 <cwd>/.pi/memory）
+ *   MEMORY_TOP     每轮注入几条（默认 5）
+ *   MEMORY_DEBUG=1 打印检索详情
+ */
+
+import { execFileSync } from "node:child_process";
+import * as fs from "node:fs";
+import * as path from "node:path";
+
+const DEBUG = process.env.MEMORY_DEBUG === "1";
+const TOP = Number(process.env.MEMORY_TOP ?? 5) || 5;
+const DATA_SUBDIR = path.join(".pi", "memory");
+
+const EXE_NAME = process.platform === "win32" ? "memory.exe" : "memory";
+
+/**
+ * 找 memory 可执行文件。优先级：
+ *   1. MEMORY_BIN 环境变量
+ *   2. <数据目录>/memory.exe     ← 跟着记忆库走，项目自包含
+ *   3. PATH 里的 memory
+ */
+function binPath(dataDir: string): string {
+  if (process.env.MEMORY_BIN) return process.env.MEMORY_BIN;
+  const local = path.join(dataDir, EXE_NAME);
+  if (fs.existsSync(local)) return local;
+  return EXE_NAME;
+}
+
+/** 找数据目录。只有 db 已存在才算启用（避免自动建库把每个目录都污染）。 */
+function resolveDataDir(cwd: string): string | null {
+  const env = process.env.MEMORY_HOME;
+  if (env && env.trim()) {
+    const dir = path.resolve(env.trim());
+    return fs.existsSync(path.join(dir, "memory.db")) ? dir : null;
+  }
+  const dir = path.join(cwd, DATA_SUBDIR);
+  return fs.existsSync(path.join(dir, "memory.db")) ? dir : null;
+}
+
+function run(args: string[], dataDir: string): string {
+  const out = execFileSync(binPath(dataDir), ["--data", dataDir, ...args], {
+    encoding: "utf8",
+    timeout: 10_000,
+    windowsHide: true,
+  });
+  return out;
+}
+
+/** 从 --plain 输出里抽出被注入的记忆 id（形如 `[#12 3.4分 tag] ...`） */
+function extractIds(plain: string): number[] {
+  const ids: number[] = [];
+  for (const m of plain.matchAll(/#(\d+)/g)) {
+    const id = Number(m[1]);
+    if (Number.isFinite(id)) ids.push(id);
+  }
+  return [...new Set(ids)];
+}
+
+export default function memoryExtension(pi: any) {
+  const cwd = process.cwd();
+  const dataDir = resolveDataDir(cwd);
+  if (!dataDir) {
+    if (DEBUG) console.error(`[memory] 未启用（${cwd} 下没有 ${DATA_SUBDIR}/memory.db）`);
+    return;
+  }
+
+  /** 本会话已经注入过的记忆 id */
+  const injected = new Set<number>();
+
+  pi.on("before_agent_start", async (event: any) => {
+    if (event?.messageType !== "user") return;
+    const prompt: string = event?.prompt ?? "";
+    if (prompt.trim().length < 2) return;
+
+    const args = ["query", prompt, "--top", String(TOP), "--plain"];
+    if (injected.size > 0) {
+      args.push("--exclude", [...injected].join(","));
+    }
+
+    let out = "";
+    try {
+      out = run(args, dataDir);
+    } catch (e) {
+      if (DEBUG) console.error(`[memory] 检索失败：${String(e)}`);
+      return;
+    }
+    if (!out.trim() || out.includes("（无相关记忆）")) return;
+
+    for (const id of extractIds(out)) injected.add(id);
+    if (DEBUG) {
+      console.error(`[memory] 注入 ${injected.size} 条累计（本轮命中见下）\n${out}`);
+    }
+
+    return {
+      message: {
+        customType: "memory-context",
+        content:
+          "## 相关记忆（来自本地记忆库，按相关度排序）\n\n" +
+          out.trim() +
+          "\n\n相关就用，不相关忽略。需要更多可以调 memory_search。",
+        display: true,
+      },
+    };
+  });
+
+  // compaction 之后上下文里的记忆没了，允许重新注入
+  pi.on("session_compact", async () => {
+    injected.clear();
+    if (DEBUG) console.error("[memory] compaction 后清空去重集合");
+  });
+
+  pi.registerTool({
+    name: "memory_add",
+    label: "记住",
+    description:
+      "把值得长期保留的事实、决定、偏好写进本地记忆库。用户说『记住这个』『记下来』时调用。content 写完整句子（不要只写关键词）。",
+    parameters: {
+      type: "object",
+      properties: {
+        content: { type: "string", description: "要记住的内容，一句完整的话" },
+        tags: { type: "string", description: "标签，逗号分隔，可省略" },
+        importance: {
+          type: "number",
+          description: "重要度 1-5，默认 3。方向性决定/血泪教训用 4-5",
+        },
+      },
+      required: ["content"],
+    },
+    async execute(_id: string, params: any) {
+      const content = String(params?.content ?? "").trim();
+      if (!content) {
+        return { content: [{ type: "text", text: "content 不能为空" }], details: {} };
+      }
+      const args = ["add", content];
+      if (params?.tags) args.push("--tags", String(params.tags));
+      if (params?.importance) args.push("--importance", String(params.importance));
+      try {
+        const out = run(args, dataDir);
+        return { content: [{ type: "text", text: `已记住：${content}` }], details: { out } };
+      } catch (e) {
+        return { content: [{ type: "text", text: `写入失败：${String(e)}` }], details: {} };
+      }
+    },
+  });
+
+  pi.registerTool({
+    name: "memory_search",
+    label: "查记忆",
+    description:
+      "在本地记忆库里按关键词搜索。每轮会自动注入相关记忆，这个工具用于需要看更多细节、或确认某件事是否记过时手动查。",
+    parameters: {
+      type: "object",
+      properties: {
+        query: { type: "string", description: "关键词或一句话" },
+        limit: { type: "number", description: "返回几条，默认 10" },
+      },
+      required: ["query"],
+    },
+    async execute(_id: string, params: any) {
+      const q = String(params?.query ?? "").trim();
+      if (!q) {
+        return { content: [{ type: "text", text: "query 不能为空" }], details: {} };
+      }
+      const limit = Math.max(1, Math.min(50, Number(params?.limit ?? 10) || 10));
+      try {
+        const out = run(["query", q, "--top", String(limit), "--plain"], dataDir);
+        // 手动查到的也算已注入，避免下一轮自动注入重复
+        for (const id of extractIds(out)) injected.add(id);
+        return {
+          content: [{ type: "text", text: out.trim() || `没找到和「${q}」相关的记忆` }],
+          details: {},
+        };
+      } catch (e) {
+        return { content: [{ type: "text", text: `检索失败：${String(e)}` }], details: {} };
+      }
+    },
+  });
+
+  if (DEBUG) console.error(`[memory] 已启用，数据目录：${dataDir}`);
+}

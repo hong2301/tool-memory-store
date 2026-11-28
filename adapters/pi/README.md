@@ -1,0 +1,119 @@
+# pi 适配层
+
+把通用记忆库接进 pi：每轮自动注入相关记忆，并提供 `memory_add` / `memory_search` 工具。
+
+**完全项目级**——扩展、可执行文件、数据库都跟着某个目录走，不装全局、不污染别的项目。
+
+## 目录结构
+
+```
+<角色/项目目录>/
+├── .pi/
+│   ├── extensions/
+│   │   └── memory.ts        ← 扩展
+│   └── memory/              ← 记忆库（数据 + 可执行文件）
+│       ├── memory.exe
+│       ├── memory.db
+│       └── blobs/
+└── （项目文件）
+```
+
+三样东西在一起，拷走目录就是完整备份。
+
+## 安装
+
+```bash
+cd <角色/项目目录>
+
+# 1. 建目录
+mkdir -p .pi/extensions .pi/memory
+
+# 2. 放可执行文件（从仓库的 dist/ 拷）
+cp <仓库>/dist/memory.exe .pi/memory/
+
+# 3. 放扩展
+cp <仓库>/adapters/pi/memory.ts .pi/extensions/
+
+# 4. 建库并写第一条
+.pi/memory/memory.exe --data .pi/memory add "初始化：这是 <角色名> 的记忆库" --tags init
+
+# 5. 在这个目录启动 pi
+pi
+```
+
+扩展加载时检查 `.pi/memory/memory.db` 是否存在：
+
+- **有** → 每轮检索并注入
+- **没有** → 一个 hook 都不注册，零影响
+
+## 可执行文件怎么找
+
+扩展按这个顺序找 `memory`：
+
+```
+1. MEMORY_BIN 环境变量
+2. <数据目录>/memory.exe        ← 默认走这个，跟着库走
+3. PATH 里的 memory
+```
+
+所以正常情况不用设任何环境变量。
+
+## 环境变量
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MEMORY_BIN` | `<数据目录>/memory.exe` | 可执行文件路径 |
+| `MEMORY_HOME` | `<cwd>/.pi/memory` | 数据目录（设了就忽略项目目录） |
+| `MEMORY_TOP` | `5` | 每轮注入几条 |
+| `MEMORY_DEBUG` | 关 | 设 `1` 打印检索详情 |
+
+## 运行时行为
+
+```
+用户输入
+  → query（排除本会话已注入的 id）
+  → 命中的注入成一条 custom message
+  → 同时把这些 id 记进已注入集合
+
+compaction 发生
+  → 清空已注入集合（上下文里的记忆没了，允许重新注入）
+
+用户说「记住这个」
+  → 模型调 memory_add → 立即入库（不等整理）
+
+会话继续聊
+  → 每轮都会尝试注入新的相关记忆，已注入的不重复
+```
+
+## 会话结束怎么归档
+
+扩展不做这件事（pi 没给统一的退出 hook）。在会话结束时手动或由外部脚本：
+
+```bash
+.pi/memory/memory.exe --data .pi/memory stage <会话文件.jsonl> --source session
+```
+
+存进 `episode` 表，等懒触发整理时提炼成记忆。
+
+pi 的会话文件在：
+
+```
+~/.pi/agent/sessions/<编码后的 cwd>/<时间戳>_<id>.jsonl
+```
+
+## 升级
+
+```bash
+# 换可执行文件（每个目录都要换一遍）
+cp <仓库>/dist/memory.exe <角色目录>/.pi/memory/
+```
+
+扩展只在接口变化时才需要换。
+
+## 已知限制
+
+| 限制 | 说明 |
+|---|---|
+| 注入会重复 | 只做了会话级去重，跨会话重复避免不了（算不上问题） |
+| 每轮一次进程启动 | 约 5~10 ms，对对话无感 |
+| 不做语义检索 | 纯关键词，同义改写查不到（以后可以加向量） |
