@@ -85,7 +85,8 @@ impl Db {
               accessed_at   TEXT    NOT NULL,
               access_count  INTEGER NOT NULL DEFAULT 0,
               from_episode  INTEGER,
-              stale         INTEGER NOT NULL DEFAULT 0
+              stale         INTEGER NOT NULL DEFAULT 0,
+              vector        BLOB
             );
             CREATE INDEX IF NOT EXISTS idx_mem_accessed ON memory(accessed_at);
             CREATE INDEX IF NOT EXISTS idx_mem_stale    ON memory(stale);
@@ -114,6 +115,24 @@ impl Db {
             );
             "#,
         )?;
+
+        // 老库补 vector 列（语义检索用）
+        let has_vec: bool = {
+            let mut ok = false;
+            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(memory)") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                    for name in rows.flatten() {
+                        if name == "vector" {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            ok
+        };
+        if !has_vec {
+            let _ = conn.execute("ALTER TABLE memory ADD COLUMN vector BLOB", []);
+        }
 
         let db = Db {
             conn,
@@ -238,6 +257,41 @@ impl Db {
         }
         tx.commit()?;
         Ok(())
+    }
+
+    /// 写/更新某条记忆的向量。
+    pub fn memory_set_vector(&self, id: i64, bytes: &[u8]) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET vector = ?1 WHERE id = ?2",
+            params![bytes, id],
+        )?;
+        Ok(())
+    }
+
+    /// 取所有未 stale 记忆的 (id, vector)，给语义重排用。
+    pub fn memory_vectors(&self) -> Result<Vec<(i64, Vec<u8>)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, vector FROM memory WHERE stale = 0 AND vector IS NOT NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
+    }
+
+    /// 还没算向量的记忆 id。
+    pub fn memory_missing_vectors(&self) -> Result<Vec<(i64, String)>> {
+        let mut stmt = self
+            .conn
+            .prepare("SELECT id, content FROM memory WHERE stale = 0 AND vector IS NULL")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
+        let mut out = Vec::new();
+        for r in rows {
+            out.push(r?);
+        }
+        Ok(out)
     }
 
     /// 找一条内容完全相同（trim 后）的未标记记忆，用于整理时去重。

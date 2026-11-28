@@ -98,23 +98,84 @@ unicode61 又会把整句中文当一个 token。LIKE + bigram 在几千到几�
 所以：白天正常用，第二天第一次调用时自动把攒下的素材整理掉。
 `query` 的检查放在**输出之后**，不影响读取结果。
 
-## 整理用什么模型
+## 模型配置
 
-任意 OpenAI 兼容的 `/chat/completions` 接口。
+整理（chat）和语义检索（embedding）**统一到同一个 provider**。
+
+### 火山方舟（当前使用）
 
 ```bash
-export MEMORY_API_BASE=https://open.bigmodel.cn/api/paas/v4   # 默认值
-export MEMORY_API_KEYS=key1,key2,key3                          # 多 key 轮换，减少限流
-export MEMORY_MODEL=glm-4-flash-250414                         # 默认值
+export MEMORY_API_BASE=https://ark.cn-beijing.volces.com/api/v3
+export MEMORY_API_KEYS=ark-xxxxx                      # 多个用逗号分隔
+export MEMORY_CHAT_MODEL=ep-xxxxxxxx                  # 推理接入点 ID（用于整理）
+export MEMORY_EMBED_MODEL=ep-xxxxxxxx                 # 推理接入点 ID（用于向量化）
 ```
 
-- 单 key 用 `MEMORY_API_KEY` 或 `GLM_API_KEY`
-- 429 / 5xx 自动换 key 重试 3 次（退避 2s、4s）
-- 401 / 403 不重试（余额或鉴权问题）
+火山的模型**必须走推理接入点**（`ep-xxxxx`），在控制台「在线推理 → 创建推理接入点」拿到。
+模型名直接调会报 `InvalidEndpointOrModel.NotFound`。
 
-整理任务很轻：从一段文本里抽出「确定性的事实/决定/偏好」，小模型足够，不需要强模型。
+### 智谱 GLM（备选）
 
-## 扩展开发
+```bash
+export MEMORY_API_BASE=https://open.bigmodel.cn/api/paas/v4
+export MEMORY_API_KEYS=key1,key2
+export MEMORY_CHAT_MODEL=glm-4.5-air
+export MEMORY_EMBED_MODEL=embedding-3
+```
+
+GLM 的 embedding 要充值；火山有免费额度。
+
+### 其他参数
+
+| 变量 | 默认 | 说明 |
+|---|---|---|
+| `MEMORY_EMBED_DIM` | 2048 | 向量维度 |
+| `MEMORY_NO_AUTO` | — | 设 `1` 关掉自动触发整理（测试用） |
+
+**没有配 `MEMORY_EMBED_MODEL` 时**：不启用语义检索，退回纯关键词（更快、零依赖）。
+
+## 语义检索怎么工作
+
+```
+关键词筛候选  ∪  向量全库 top 50
+        ↓
+融合：0.4 × 关键词归一 + 0.6 × 余弦相似度
+        ↓
+阈值 0.25 过滤掉两边都低的
+```
+
+为什么是并集：关键词（bigram）要求连续 2 字相同，太苛刻——
+「我的猫叫什么」匹配不到「用户养了两只猫」。向量单独出候选能补上这类。
+
+实测：
+
+```
+「配色方案」              → 0.80  命中
+「上次那个颜色怎么定的」    → 0.30  命中（纯语义）
+「我的猫叫什么」           → 0.30  命中（纯语义）
+「今天天气怎么样」         → 过滤  正确
+```
+
+## 整理时的去重
+
+三层，从便宜到贵：
+
+```
+① 完全匹配      TRIM(content) 相同        → 提升已有条目权重
+② 批内相似      ���符 bigram Jaccard ≥ 0.7 → 本批已写入的，跳过
+③ 语义相似      embedding 余弦 ≥ 0.9      → 跟库里已有的，跳过
+```
+
+③ 依赖 API，失败会静默跳过（所以 ① ② 必须在）。
+
+## 并发保护
+
+整理会在两种情况下跑：手动 `consolidate` 和自动触发。两者可能撞上。
+
+防护：读到 episode 后**立刻标 `processing`**，处理完才改 `consolidated`。
+否则 LLM 调用那 2~5 秒里，另一个进程也会读到同一条 pending，导致双写重复。
+
+## 扩展开发## 扩展开发
 
 核心库只负责存取。**注入、触发时机、UI 这些属于适配层**，放在 `adapters/` 下按需实现。
 

@@ -7,7 +7,14 @@
 //!   记忆库量级（几千到几万条）完全够用，中英文都准。
 
 use crate::db::{days_since, Db, Memory};
+use crate::embed::{self, EmbedConfig};
 use anyhow::Result;
+
+/// 语义重排所需的上下文（不启用时为 None）
+pub struct Semantic<'a> {
+    pub cfg: &'a EmbedConfig,
+    pub keys: &'a [String],
+}
 
 /// 权重半衰期：30 天没访问，权重减半
 const HALF_LIFE_DAYS: f64 = 30.0;
@@ -111,6 +118,16 @@ pub fn weight(importance: i64, access_count: i64, accessed_at: &str, coverage: f
 
 /// 检索。返回按权重降序排列的记忆（含 attachments）。
 pub fn search(db: &Db, query: &str, opts: &SearchOptions) -> Result<Vec<Memory>> {
+    search_with(db, query, opts, None)
+}
+
+/// 带语义重排的检索：关键词负责召回，向量负责排序。
+pub fn search_with(
+    db: &Db,
+    query: &str,
+    opts: &SearchOptions,
+    semantic: Option<&Semantic>,
+) -> Result<Vec<Memory>> {
     let words = tokenize(query);
     if words.is_empty() {
         return Ok(Vec::new());
@@ -187,6 +204,51 @@ pub fn search(db: &Db, query: &str, opts: &SearchOptions) -> Result<Vec<Memory>>
         }
         m.score = Some(score);
         hits.push(m);
+    }
+
+    // 语义检索：关键词 ∪ 向量（并集），再融合分数
+    //
+    // 只靠关键词筛候选会漏掉「语义相关但字面不重合」的记忆
+    // （bigram 要求连续 2 字相同，太苛刻），所以向量单独出候选。
+    if let Some(sem) = semantic {
+        if let Ok(qv) = embed::embed(sem.cfg, sem.keys, query) {
+            // 全库算余弦（几千条量级，<10ms）
+            let vecs = db.memory_vectors().unwrap_or_default();
+            let mut by_vec: Vec<(i64, f64)> = vecs
+                .iter()
+                .map(|(id, b)| (*id, embed::cosine(&qv, &embed::from_bytes(b)) as f64))
+                .collect();
+            by_vec.sort_by(|a, b| b.1.partial_cmp(&a.1).unwrap_or(std::cmp::Ordering::Equal));
+            by_vec.truncate(50);
+
+            // 把向量候选里没被关键词命中的补进来
+            let existing: std::collections::HashSet<i64> = hits.iter().map(|m| m.id).collect();
+            let mut kw_scores: std::collections::HashMap<i64, f64> = hits
+                .iter()
+                .map(|m| (m.id, m.score.unwrap_or(0.0)))
+                .collect();
+            let max_kw = kw_scores.values().cloned().fold(0.0f64, f64::max).max(1e-6);
+
+            for (id, _) in &by_vec {
+                if existing.contains(id) {
+                    continue;
+                }
+                if let Ok(Some(m)) = db.memory_get(*id) {
+                    kw_scores.insert(*id, 0.0);
+                    hits.push(m);
+                }
+            }
+
+            // 融合：0.4 × 关键词归一 + 0.6 × 余弦
+            let cos_map: std::collections::HashMap<i64, f64> = by_vec.into_iter().collect();
+            for m in hits.iter_mut() {
+                let kw = kw_scores.get(&m.id).copied().unwrap_or(0.0) / max_kw;
+                let cos = cos_map.get(&m.id).copied().unwrap_or(0.0);
+                m.score = Some(0.4 * kw + 0.6 * cos);
+            }
+            // 过滤掉两边都很低的
+            hits.retain(|m| m.score.unwrap_or(0.0) >= 0.25);
+        }
     }
 
     hits.sort_by(|a, b| {

@@ -4,6 +4,7 @@
 
 mod blob;
 mod consolidate;
+mod embed;
 mod db;
 mod maintain;
 mod search;
@@ -13,7 +14,30 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use db::{now_iso, Db};
-use search::{search, SearchOptions};
+use embed::EmbedConfig;
+use search::{search_with, SearchOptions, Semantic};
+
+/// 读一次统一的 API 配置（chat 和 embedding 共用 base/key）
+fn api_keys() -> Vec<String> {
+    std::env::var("MEMORY_API_KEYS")
+        .or_else(|_| std::env::var("GLM_API_KEYS"))
+        .or_else(|_| std::env::var("MEMORY_API_KEY"))
+        .or_else(|_| std::env::var("GLM_API_KEY"))
+        .map(|raw| {
+            raw.split(|c| c == ',' || c == ';' || c == '\n')
+                .map(|s| s.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+/// 给一条记忆算向量（失败静默，留给 reindex 补）
+fn try_embed(db: &Db, cfg: &EmbedConfig, keys: &[String], id: i64, content: &str) {
+    if let Ok(v) = embed::embed(cfg, keys, content) {
+        let _ = db.memory_set_vector(id, &embed::to_bytes(&v));
+    }
+}
 
 #[derive(Parser)]
 #[command(name = "memory", version, about = "通用记忆库：一切皆记忆，记忆即文本")]
@@ -106,6 +130,11 @@ enum Cmd {
     Export { file: String },
     /// 从 JSONL 导入
     Import { file: String },
+    /// 给还没有向量的记忆补算（换 embedding 模型后要跑一次）
+    Reindex {
+        #[arg(long)]
+        verbose: bool,
+    },
 
     /// 内部：后台整理入口（不列在 help 里）
     #[command(hide = true)]
@@ -146,6 +175,9 @@ fn run() -> Result<()> {
             attach,
         } => {
             let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 5), None)?;
+            if let Some(cfg) = EmbedConfig::from_env() {
+                try_embed(&db, &cfg, &api_keys(), id, &content);
+            }
             for f in &attach {
                 link_attachment(&db, id, f, None)?;
             }
@@ -174,7 +206,13 @@ fn run() -> Result<()> {
                 exclude: exclude_ids,
                 tag,
             };
-            let hits = search(&db, &text, &opts)?;
+            let keys = api_keys();
+            let cfg_opt = EmbedConfig::from_env();
+            let sem = cfg_opt.as_ref().map(|c| Semantic {
+                cfg: c,
+                keys: &keys,
+            });
+            let hits = search_with(&db, &text, &opts, sem.as_ref())?;
             db.memory_touch(&hits.iter().map(|m| m.id).collect::<Vec<_>>())?;
 
             if plain {
@@ -292,7 +330,14 @@ fn run() -> Result<()> {
             if !db.lock_acquire(pid)? {
                 return Err(anyhow!("另一个整理进程正在跑"));
             }
-            let result = consolidate::run(&db, &cfg, verbose);
+            let keys = api_keys();
+            let ecfg = EmbedConfig::from_env();
+            let dedup = ecfg.as_ref().map(|c| consolidate::Dedup {
+                cfg: c,
+                keys: &keys,
+                threshold: 0.9,
+            });
+            let result = consolidate::run(&db, &cfg, dedup.as_ref(), verbose);
             let _ = db.lock_release(pid);
             let n = result?;
             println!("{}", serde_json::json!({"written": n, "ok": true}));
@@ -312,7 +357,14 @@ fn run() -> Result<()> {
                     return Ok(());
                 }
             };
-            let r = consolidate::run(&db, &cfg, false);
+            let keys = api_keys();
+            let ecfg = EmbedConfig::from_env();
+            let dedup = ecfg.as_ref().map(|c| consolidate::Dedup {
+                cfg: c,
+                keys: &keys,
+                threshold: 0.9,
+            });
+            let r = consolidate::run(&db, &cfg, dedup.as_ref(), false);
             let _ = db.lock_release(pid);
             r?;
         }
@@ -344,6 +396,40 @@ fn run() -> Result<()> {
             }
             std::fs::write(&file, out)?;
             println!("{}", serde_json::json!({"exported": items.len(), "file": file}));
+        }
+
+        Cmd::Reindex { verbose } => {
+            let cfg = EmbedConfig::from_env()
+                .ok_or_else(|| anyhow!("没配 MEMORY_EMBED_MODEL，无法补向量"))?;
+            let keys = api_keys();
+            if keys.is_empty() {
+                return Err(anyhow!("没有 API key"));
+            }
+            let missing = db.memory_missing_vectors()?;
+            if missing.is_empty() {
+                println!("{}", serde_json::json!({"done": 0, "msg": "所有记忆都有向量"}));
+                return Ok(());
+            }
+            let mut ok = 0usize;
+            let mut fail = 0usize;
+            for (id, content) in &missing {
+                match embed::embed(&cfg, &keys, content) {
+                    Ok(v) => {
+                        db.memory_set_vector(*id, &embed::to_bytes(&v))?;
+                        ok += 1;
+                        if verbose {
+                            eprintln!("  #{} ✓ ({} 维)", id, v.len());
+                        }
+                    }
+                    Err(e) => {
+                        fail += 1;
+                        if verbose {
+                            eprintln!("  #{} ✗ {e}", id);
+                        }
+                    }
+                }
+            }
+            println!("{}", serde_json::json!({"done": ok, "failed": fail}));
         }
 
         Cmd::Import { file } => {
