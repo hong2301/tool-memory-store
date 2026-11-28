@@ -194,6 +194,134 @@ fn parse_extracted(text: &str) -> Vec<(i64, Option<String>, String)> {
     out
 }
 
+/// 让模型判断每条新记忆该怎么处理（新增 / 合并 / 覆盖 / 丢弃）。
+/// 一条记忆操作
+#[derive(Debug)]
+enum Op {
+    New(String),
+    Merge(i64, String),
+    Update(i64, String),
+    Skip,
+}
+
+const MERGE_PROMPT: &str = r#"下面是对比：新提炼出的记忆 vs 库里已有的相似记忆。
+
+对每一条新记忆，判断怎么处理：
+
+NEW    : 库里那条讲的是别的事，直接新增
+MERGE  : 和旧的是同一件事的不同方面/细节，合并成一条更完整的
+UPDATE : 旧的那条过时或不准确了，用新的替换
+SKIP   : 新的不如旧的准确，丢掉
+
+输出格式（每行一条，不要序号、不要解释）：
+<操作>|<旧记忆id，NEW 时写 ->|<最终内容>
+
+新记忆：
+{NEW}
+
+库里相似记忆：
+{OLD}"#;
+
+fn plan_ops(
+    cfg: &LlmConfig,
+    new_items: &[(i64, Option<String>, String)],
+    old_items: &[(i64, String)],
+) -> Result<Vec<Op>> {
+    let new_list: String = new_items
+        .iter()
+        .enumerate()
+        .map(|(i, (_, _, c))| format!("{}. {}", i + 1, c))
+        .collect::<Vec<_>>()
+        .join("
+");
+    let old_list: String = old_items
+        .iter()
+        .map(|(id, c)| format!("#{} {}", id, c))
+        .collect::<Vec<_>>()
+        .join("
+");
+
+    let user = MERGE_PROMPT
+        .replace("{NEW}", &new_list)
+        .replace("{OLD}", &old_list);
+
+    let body = serde_json::json!({
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": "你在整理一份长期记忆库，只输出结果行。"},
+            {"role": "user", "content": user}
+        ],
+        "temperature": 0.2,
+        "max_tokens": 1500,
+        "thinking": {"type": "disabled"}
+    });
+
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        let key = next_key_cfg(cfg);
+        let r = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Content-Type", "application/json")
+            .timeout(std::time::Duration::from_secs(60))
+            .send_json(body.clone());
+        match r {
+            Ok(resp) => {
+                let v: serde_json::Value =
+                    resp.into_json().map_err(|e| anyhow!("响应不是 JSON：{e}"))?;
+                let text = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("没有 content"))?;
+                return Ok(parse_ops(text));
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let b = resp.into_string().unwrap_or_default();
+                last_err = format!("HTTP {code}: {}", b.chars().take(120).collect::<String>());
+                if !(code == 429 || (500..600).contains(&code)) {
+                    return Err(anyhow!("{last_err}"));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2 + attempt as u64));
+            }
+            Err(e) => {
+                last_err = format!("{e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+    Err(anyhow!("判断失败：{last_err}"))
+}
+
+fn parse_ops(text: &str) -> Vec<Op> {
+    let mut out = Vec::new();
+    for line in text.lines() {
+        let line = line
+            .trim_start_matches(|c: char| matches!(c, '-' | '*' | '•' | ' '))
+            .trim();
+        if line.is_empty() {
+            continue;
+        }
+        let parts: Vec<&str> = line.split('|').collect();
+        if parts.len() < 3 {
+            continue;
+        }
+        let kind = parts[0].trim().to_uppercase();
+        let id_part = parts[1].trim();
+        let content = parts[2..].join("|").trim().to_string();
+        if content.is_empty() {
+            continue;
+        }
+        let id = id_part.trim_start_matches('#').parse::<i64>().ok();
+        match (kind.as_str(), id) {
+            ("NEW", _) => out.push(Op::New(content)),
+            ("MERGE", Some(i)) => out.push(Op::Merge(i, content)),
+            ("UPDATE", Some(i)) => out.push(Op::Update(i, content)),
+            ("SKIP", _) => out.push(Op::Skip),
+            _ => {}
+        }
+    }
+    out
+}
+
 fn truncate_chars(s: &str, max: usize) -> String {
     if s.chars().count() <= max {
         return s.to_string();
@@ -257,67 +385,175 @@ pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Re
 
     let mut written = 0usize;
     let mut errors: Vec<String> = Vec::new();
-    /// 本批已写入的 (内容, id)，用于批内去重
+    // 本批已写入的 (内容, id)，用于批内去重
     let mut batch: Vec<(String, i64)> = Vec::new();
 
+    // ── 先把整批标成 processing（防并发重复处理）
+    let mut claimed: Vec<i64> = Vec::new();
     for ep in &episodes {
-        // 先占位：立刻标成 processing，避免后台整理和手动整理并发时
-        // 都读到同一条 pending（LLM 调用有 2~5 秒窗口）
-        if db.episode_mark(ep.id, "processing").is_err() {
+        if db.episode_mark(ep.id, "processing").is_ok() {
+            claimed.push(ep.id);
+        }
+    }
+    if claimed.is_empty() {
+        return Ok(0);
+    }
+
+    // ── 合并成一段再提炼
+    //
+    // 逐条提炼看不到前因后果，模型分不清「过程」和「结论」，
+    // 会把「你看到我鼠标了吗」这种一问一答也记成事实。
+    // 整批拼起来才能判断哪句是结论。
+    let mut combined = String::new();
+    for ep in &episodes {
+        if !claimed.contains(&ep.id) {
             continue;
         }
-        match extract(cfg, &ep.content) {
-            Ok(items) => {
-                for (importance, tags, content) in items {
-                    // 完全相同的跳过，改为提升已有条目的权重
-                    if let Some(existing) = db.memory_find_same(&content)? {
-                        db.memory_bump_importance(existing, 1)?;
-                        if verbose {
-                            eprintln!("  跳过重复（提升 #{}）", existing);
-                        }
-                        continue;
-                    }
-                    // 批内重复（不同 episode 或同一段里 LLM 自己重复了）
-                    if let Some((_, id)) = batch
-                        .iter()
-                        .find(|(prev, _)| jaccard(prev, &content) >= 0.7)
-                    {
-                        db.memory_bump_importance(*id, 1)?;
-                        if verbose {
-                            eprintln!("  批内重复（提升 #{}）：{}", id, content);
-                        }
-                        continue;
-                    }
+        let body = ep.content.trim();
+        if body.is_empty() {
+            continue;
+        }
+        if combined.chars().count() + body.chars().count() > EPISODE_MAX_CHARS {
+            break;
+        }
+        combined.push_str("
+---
+");
+        combined.push_str(body);
+    }
+    let combined = combined.trim().to_string();
 
-                    // 语义重复也跳过（措辞不同但意思一样）
-                    if let Some(d) = dedup {
-                        if let Some(existing) = d.find(db, &content) {
-                            db.memory_bump_importance(existing, 1)?;
-                            if verbose {
-                                eprintln!("  语义重复（提升 #{}）：{}", existing, content);
+    if combined.is_empty() {
+        for id in &claimed {
+            let _ = db.episode_mark(*id, "consolidated");
+        }
+        return Ok(0);
+    }
+
+    match extract(cfg, &combined) {
+        Ok(mut items) => {
+            // ── 记忆改进：找出和新内容相关的旧记忆，让模型判断 MERGE/UPDATE/NEW
+            if let Some(d) = dedup {
+                let mut relate: Vec<(i64, String)> = Vec::new();
+                for (_, _, content) in &items {
+                    if let Some(v) = crate::embed::embed(d.cfg, d.keys, content).ok() {
+                        for (id, bytes) in db.memory_vectors().unwrap_or_default() {
+                            let cos = crate::embed::cosine(&v, &crate::embed::from_bytes(&bytes));
+                            if cos >= 0.75 && !relate.iter().any(|(i, _)| *i == id) {
+                                if let Ok(Some(m)) = db.memory_get(id) {
+                                    relate.push((id, m.content));
+                                }
                             }
-                            continue;
                         }
-                    }
-                    let id = db.memory_add(&content, tags.as_deref(), importance, Some(ep.id))?;
-                    // 新记忆立刻算向量，供本次整理后续条目去重
-                    if let Some(d) = dedup {
-                        if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
-                            let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
-                        }
-                    }
-                    batch.push((content.clone(), id));
-                    written += 1;
-                    if verbose {
-                        eprintln!("  + #{} [{}] {}", id, importance, content);
                     }
                 }
-                db.episode_mark(ep.id, "consolidated")?;
+                if !relate.is_empty() {
+                    match plan_ops(cfg, &items, &relate) {
+                        Ok(ops) => {
+                            if verbose {
+                                eprintln!("  发现 {} 条相关旧记忆，模型判断：{} 个操作", relate.len(), ops.len());
+                            }
+                            for op in ops {
+                                match op {
+                                    Op::New(c) => {
+                                        // 用 c 替换掉同名的新条目内容
+                                        if let Some(slot) = items.iter_mut().find(|(_, _, x)| *x == c) {
+                                            slot.2 = c;
+                                        }
+                                    }
+                                    Op::Merge(id, merged) => {
+                                        db.memory_update(id, &merged)?;
+                                        db.memory_bump_importance(id, 1)?;
+                                        if let Some(d) = dedup {
+                                            if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &merged) {
+                                                let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                                            }
+                                        }
+                                        // 从待写列表里去掉对应的新条目
+                                        items.retain(|(_, _, c)| !merged.contains(c.as_str()) || *c == merged);
+                                        if verbose {
+                                            eprintln!("  合并 → #{}: {}", id, merged);
+                                        }
+                                    }
+                                    Op::Update(id, updated) => {
+                                        db.memory_update(id, &updated)?;
+                                        if let Some(d) = dedup {
+                                            if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &updated) {
+                                                let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                                            }
+                                        }
+                                        items.retain(|(_, _, c)| !updated.contains(c.as_str()) || *c == updated);
+                                        if verbose {
+                                            eprintln!("  覆盖 #{}: {}", id, updated);
+                                        }
+                                    }
+                                    Op::Skip => {
+                                        if verbose {
+                                            eprintln!("  丢弃（旧的更准）");
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        Err(e) => {
+                            if verbose {
+                                eprintln!("  判断失败（跳过改进，只新增）：{e}");
+                            }
+                        }
+                    }
+                }
             }
-            Err(e) => {
-                errors.push(format!("episode #{}: {e}", ep.id));
-                // 失败退回 pending，下次重试
-                let _ = db.episode_mark(ep.id, "pending");
+
+            for (importance, tags, content) in items {
+                // 完全相同的跳过，改为提升已有条目的权重
+                if let Some(existing) = db.memory_find_same(&content)? {
+                    db.memory_bump_importance(existing, 1)?;
+                    if verbose {
+                        eprintln!("  跳过重复（提升 #{}）", existing);
+                    }
+                    continue;
+                }
+                // 批内重复
+                if let Some((_, id)) = batch
+                    .iter()
+                    .find(|(prev, _)| jaccard(prev, &content) >= 0.7)
+                {
+                    db.memory_bump_importance(*id, 1)?;
+                    if verbose {
+                        eprintln!("  批内重复（提升 #{}）：{}", id, content);
+                    }
+                    continue;
+                }
+                // 语义重复
+                if let Some(d) = dedup {
+                    if let Some(existing) = d.find(db, &content) {
+                        db.memory_bump_importance(existing, 1)?;
+                        if verbose {
+                            eprintln!("  语义重复（提升 #{}）：{}", existing, content);
+                        }
+                        continue;
+                    }
+                }
+                let id = db.memory_add(&content, tags.as_deref(), importance, None)?;
+                if let Some(d) = dedup {
+                    if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
+                        let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                    }
+                }
+                batch.push((content.clone(), id));
+                written += 1;
+                if verbose {
+                    eprintln!("  + #{} [{}] {}", id, importance, content);
+                }
+            }
+            for id in &claimed {
+                let _ = db.episode_mark(*id, "consolidated");
+            }
+        }
+        Err(e) => {
+            errors.push(format!("batch({} 条): {e}", claimed.len()));
+            for id in &claimed {
+                let _ = db.episode_mark(*id, "pending");
             }
         }
     }

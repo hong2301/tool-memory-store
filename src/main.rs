@@ -107,10 +107,10 @@ enum Cmd {
     Init,
     /// 统计
     Stats,
-    /// 存入待整理素材（不进检索）
+    /// 存入待整理素材（不进检索）。给一段文本，或从 stdin 读
     Stage {
-        /// 文件路径，- 表示 stdin
-        file: String,
+        /// 文本内容；省略或写 `-` 时从 stdin 读
+        text: Option<String>,
         #[arg(long)]
         source: Option<String>,
     },
@@ -313,15 +313,16 @@ fn run() -> Result<()> {
             consolidate::maybe_trigger(&db, &dir);
         }
 
-        Cmd::Stage { file, source } => {
-            let content = if file == "-" {
-                use std::io::Read;
-                let mut s = String::new();
-                std::io::stdin().read_to_string(&mut s)?;
-                s
-            } else {
-                std::fs::read_to_string(&file)
-                    .map_err(|e| anyhow!("读不了 {}：{e}", file))?
+        Cmd::Stage { text, source } => {
+            // stage 只认文本。文件和其它东西都是附件，读取是调用方的事。
+            let content = match text.as_deref() {
+                Some(s) if s != "-" => s.to_string(),
+                _ => {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
             };
             if content.trim().is_empty() {
                 return Err(anyhow!("内容为空，没有东西可存"));

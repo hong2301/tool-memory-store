@@ -64,11 +64,12 @@ function resolveDataDir(cwd: string): string | null {
   return fs.existsSync(path.join(dir, "memory.db")) ? dir : null;
 }
 
-function run(args: string[], dataDir: string): string {
+function run(args: string[], dataDir: string, input?: string): string {
   const out = execFileSync(binPath(dataDir), ["--data", dataDir, ...args], {
     encoding: "utf8",
     timeout: 10_000,
     windowsHide: true,
+    input,
   });
   return out;
 }
@@ -96,6 +97,33 @@ export default function memoryExtension(pi: any) {
 
   /** 本会话已经注入过的记忆 id */
   const injected = new Set<number>();
+
+  /**
+   * 每轮把用户说的话存进 episode（不调模型，一次 INSERT 约 1ms）。
+   * 这样对话内容会攒着，等懒触发整理时提炼成记忆——
+   * 否则只有模型主动 memory_add 的内容能进库，其余全丢。
+   */
+  function stageTurn(prompt: string) {
+    // 去掉 agent_send 带来的包装，只留正文
+    let text = prompt.trim();
+    text = text.replace(/^\[agent-network\][\s\S]*?\n/, "");
+    text = text.replace(/\n*\(If a reply is expected[\s\S]*$/, "");
+    // 剩下是 JSON 的话，把各个 value 拼起来
+    if (text.startsWith("{") && text.endsWith("}")) {
+      try {
+        const obj = JSON.parse(text);
+        const parts = Object.values(obj).filter((v) => typeof v === "string") as string[];
+        if (parts.length) text = parts.join("\n");
+      } catch { /* 不是合法 JSON 就原样保留 */ }
+    }
+    text = text.trim();
+    if (text.length < 6) return; // 太短的不值得存（"嗯""好"）
+    try {
+      run(["stage", "-", "--source", "turn"], dataDir, text);
+    } catch (e) {
+      trace(`  stage 失败：${String(e)}`);
+    }
+  }
 
   pi.on("before_agent_start", async (event: any) => {
     // 用户打字是 "user"；agent_send / pi.sendMessage 进来的是 "custom"，两者都要处理
@@ -140,12 +168,15 @@ export default function memoryExtension(pi: any) {
     }
     if (!Array.isArray(rows) || rows.length === 0) {
       trace("  跳过：没有命中");
+      stageTurn(prompt);
       return;
     }
 
     const ids = rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
     for (const id of ids) injected.add(id);
     trace(`  注入 ids=${JSON.stringify(ids)} 累计=${injected.size}`);
+
+    stageTurn(prompt);
 
     return {
       message: {

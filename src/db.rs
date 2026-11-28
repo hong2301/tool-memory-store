@@ -294,6 +294,18 @@ impl Db {
         Ok(out)
     }
 
+    /// 改写某条记忆的内容（整理时 MERGE / UPDATE 用）。
+    pub fn memory_update(&self, id: i64, content: &str) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET content = ?1, accessed_at = ?2 WHERE id = ?3",
+            params![content, now_iso(), id],
+        )?;
+        // 内容变了，旧向量作废，等重新算
+        self.conn
+            .execute("UPDATE memory SET vector = NULL WHERE id = ?1", params![id])?;
+        Ok(())
+    }
+
     /// 找一条内容完全相同（trim 后）的未标记记忆，用于整理时去重。
     pub fn memory_find_same(&self, content: &str) -> Result<Option<i64>> {
         Ok(self
