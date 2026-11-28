@@ -19,25 +19,16 @@ pub struct EmbedConfig {
 }
 
 impl EmbedConfig {
-    pub fn from_env() -> Option<Self> {
-        let model = std::env::var("MEMORY_EMBED_MODEL")
-            .ok()
-            .or_else(|| Some("top-embedding".to_string()))?;
-        if model.trim().is_empty() {
+    /// 从统一配置构造；没配 embed_model 就返回 None（= 不启用语义检索）
+    pub fn from_config(c: &crate::config::Config) -> Option<Self> {
+        if !c.embed_enabled() {
             return None;
         }
-        let base_url = std::env::var("MEMORY_EMBED_BASE")
-            .or_else(|_| std::env::var("MEMORY_API_BASE"))
-            .unwrap_or_else(|_| "https://ark.cn-beijing.volces.com/api/v3".to_string());
-        let dimensions = std::env::var("MEMORY_EMBED_DIM")
-            .ok()
-            .and_then(|s| s.parse::<u32>().ok())
-            .unwrap_or(2048);
-        Some(Self { base_url, model, dimensions })
-    }
-
-    pub fn enabled(&self) -> bool {
-        true
+        Some(Self {
+            base_url: c.api_base.clone(),
+            model: c.embed_model.clone(),
+            dimensions: c.embed_dim,
+        })
     }
 }
 

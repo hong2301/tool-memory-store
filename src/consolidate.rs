@@ -28,35 +28,16 @@ pub struct LlmConfig {
 }
 
 impl LlmConfig {
-    pub fn from_env() -> Result<Self> {
-        let base_url = std::env::var("MEMORY_API_BASE")
-            .or_else(|_| std::env::var("GLM_API_BASE"))
-            .unwrap_or_else(|_| "https://ark.cn-beijing.volces.com/api/v3".to_string());
-
-        // 优先 MEMORY_API_KEYS / GLM_API_KEYS（逗号或换行分隔），退回单 key
-        let raw = std::env::var("MEMORY_API_KEYS")
-            .or_else(|_| std::env::var("GLM_API_KEYS"))
-            .or_else(|_| std::env::var("MEMORY_API_KEY"))
-            .or_else(|_| std::env::var("GLM_API_KEY"))
-            .map_err(|_| anyhow!("没找到 API key：设 MEMORY_API_KEY 或 GLM_API_KEY"))?;
-
-        let api_keys: Vec<String> = raw
-            .split(|c| c == ',' || c == '\n' || c == ';')
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty())
-            .collect();
-        if api_keys.is_empty() {
-            return Err(anyhow!("API key 为空"));
+    pub fn from_config(c: &crate::config::Config) -> Result<Self> {
+        if !c.has_keys() {
+            return Err(anyhow!(
+                "没配 API key：在 <数据目录>/config.json 的 api_keys，或设 MEMORY_API_KEYS"
+            ));
         }
-
-        // 火山方舟的模型名（也可填推理接入点 ID，形如 ep-xxxxx）
-        let model = std::env::var("MEMORY_CHAT_MODEL")
-            .or_else(|_| std::env::var("MEMORY_MODEL"))
-            .unwrap_or_else(|_| "doubao-1-5-lite-32k-250115".to_string());
         Ok(Self {
-            base_url,
-            api_keys,
-            model,
+            base_url: c.api_base.clone(),
+            api_keys: c.api_keys.clone(),
+            model: c.chat_model.clone(),
         })
     }
 }

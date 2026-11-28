@@ -3,6 +3,7 @@
 //! 一切皆记忆，记忆即文本，附件从属。
 
 mod blob;
+mod config;
 mod consolidate;
 mod embed;
 mod db;
@@ -13,6 +14,7 @@ use anyhow::{anyhow, Result};
 use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
+use config::Config;
 use db::{now_iso, Db};
 use embed::EmbedConfig;
 use search::{search_with, SearchOptions, Semantic};
@@ -101,6 +103,8 @@ enum Cmd {
     },
     /// 软删除（不物理删，可恢复）
     Forget { id: i64 },
+    /// 初始化数据目录：建库 + 写一份 config.json 示例
+    Init,
     /// 统计
     Stats,
     /// 存入待整理素材（不进检索）
@@ -175,8 +179,9 @@ fn run() -> Result<()> {
             attach,
         } => {
             let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 5), None)?;
-            if let Some(cfg) = EmbedConfig::from_env() {
-                try_embed(&db, &cfg, &api_keys(), id, &content);
+            let conf = Config::load(&dir);
+            if let Some(cfg) = EmbedConfig::from_config(&conf) {
+                try_embed(&db, &cfg, &conf.api_keys, id, &content);
             }
             for f in &attach {
                 link_attachment(&db, id, f, None)?;
@@ -206,12 +211,16 @@ fn run() -> Result<()> {
                 exclude: exclude_ids,
                 tag,
             };
-            let keys = api_keys();
-            let cfg_opt = EmbedConfig::from_env();
+            let conf = Config::load(&dir);
+            let cfg_opt = EmbedConfig::from_config(&conf);
             let sem = cfg_opt.as_ref().map(|c| Semantic {
                 cfg: c,
-                keys: &keys,
+                keys: &conf.api_keys,
             });
+            let mut opts = opts;
+            if conf.min_score > 0.0 {
+                opts.min_score = conf.min_score;
+            }
             let hits = search_with(&db, &text, &opts, sem.as_ref())?;
             db.memory_touch(&hits.iter().map(|m| m.id).collect::<Vec<_>>())?;
 
@@ -284,6 +293,21 @@ fn run() -> Result<()> {
             }
         }
 
+        Cmd::Init => {
+            let wrote = Config::write_example(&dir)?;
+            println!(
+                "{}",
+                serde_json::json!({
+                    "data_dir": dir.display().to_string(),
+                    "config_written": wrote,
+                    "db": dir.join("memory.db").display().to_string(),
+                })
+            );
+            if wrote {
+                eprintln!("已写 {}，把 api_keys / chat_model / embed_model 填上", dir.join("config.json").display());
+            }
+        }
+
         Cmd::Stats => {
             println!("{}", serde_json::to_string_pretty(&db.stats()?)?);
             consolidate::maybe_trigger(&db, &dir);
@@ -312,7 +336,8 @@ fn run() -> Result<()> {
             dry_run,
             verbose,
         } => {
-            let cfg = consolidate::LlmConfig::from_env()?;
+            let conf = Config::load(&dir);
+            let cfg = consolidate::LlmConfig::from_config(&conf)?;
             if dry_run {
                 let eps = db.episode_pending(if all { 1000 } else { 20 })?;
                 println!("待整理 episode：{} 条", eps.len());
@@ -330,12 +355,11 @@ fn run() -> Result<()> {
             if !db.lock_acquire(pid)? {
                 return Err(anyhow!("另一个整理进程正在跑"));
             }
-            let keys = api_keys();
-            let ecfg = EmbedConfig::from_env();
+            let ecfg = EmbedConfig::from_config(&conf);
             let dedup = ecfg.as_ref().map(|c| consolidate::Dedup {
                 cfg: c,
-                keys: &keys,
-                threshold: 0.9,
+                keys: &conf.api_keys,
+                threshold: conf.dedup_threshold,
             });
             let result = consolidate::run(&db, &cfg, dedup.as_ref(), verbose);
             let _ = db.lock_release(pid);
@@ -348,7 +372,8 @@ fn run() -> Result<()> {
             if !db.lock_acquire(pid)? {
                 return Ok(());
             }
-            let cfg = match consolidate::LlmConfig::from_env() {
+            let bg_conf = Config::load(&dir);
+            let cfg = match consolidate::LlmConfig::from_config(&bg_conf) {
                 Ok(c) => c,
                 Err(e) => {
                     let _ = db.meta_set("last_attempt_at", &now_iso());
@@ -357,12 +382,11 @@ fn run() -> Result<()> {
                     return Ok(());
                 }
             };
-            let keys = api_keys();
-            let ecfg = EmbedConfig::from_env();
+            let ecfg = EmbedConfig::from_config(&bg_conf);
             let dedup = ecfg.as_ref().map(|c| consolidate::Dedup {
                 cfg: c,
-                keys: &keys,
-                threshold: 0.9,
+                keys: &bg_conf.api_keys,
+                threshold: bg_conf.dedup_threshold,
             });
             let r = consolidate::run(&db, &cfg, dedup.as_ref(), false);
             let _ = db.lock_release(pid);
@@ -399,12 +423,10 @@ fn run() -> Result<()> {
         }
 
         Cmd::Reindex { verbose } => {
-            let cfg = EmbedConfig::from_env()
-                .ok_or_else(|| anyhow!("没配 MEMORY_EMBED_MODEL，无法补向量"))?;
-            let keys = api_keys();
-            if keys.is_empty() {
-                return Err(anyhow!("没有 API key"));
-            }
+            let conf = Config::load(&dir);
+            let cfg = EmbedConfig::from_config(&conf)
+                .ok_or_else(|| anyhow!("没配 embed_model / api_keys，无法补向量"))?;
+            let keys = conf.api_keys.clone();
             let missing = db.memory_missing_vectors()?;
             if missing.is_empty() {
                 println!("{}", serde_json::json!({"done": 0, "msg": "所有记忆都有向量"}));

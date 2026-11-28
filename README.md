@@ -98,43 +98,68 @@ unicode61 又会把整句中文当一个 token。LIKE + bigram 在几千到几�
 所以：白天正常用，第二天第一次调用时自动把攒下的素材整理掉。
 `query` 的检查放在**输出之后**，不影响读取结果。
 
-## 模型配置
+## 配置
 
-整理（chat）和语义检索（embedding）**统一到同一个 provider**。
-
-### 火山方舟（当前使用）
+**配置放在数据目录下**：`<数据目录>/config.json`，跟着记忆库走。
 
 ```bash
-export MEMORY_API_BASE=https://ark.cn-beijing.volces.com/api/v3
-export MEMORY_API_KEYS=ark-xxxxx                      # 多个用逗号分隔
-export MEMORY_CHAT_MODEL=ep-xxxxxxxx                  # 推理接入点 ID（用于整理）
-export MEMORY_EMBED_MODEL=ep-xxxxxxxx                 # 推理接入点 ID（用于向量化）
+memory --data .pi/memory init     # 建库 + 写一份 config.json 示例
 ```
 
-火山的模型**必须走推理接入点**（`ep-xxxxx`），在控制台「在线推理 → 创建推理接入点」拿到。
-模型名直接调会报 `InvalidEndpointOrModel.NotFound`。
+```json
+{
+  "api_base": "https://ark.cn-beijing.volces.com/api/v3",
+  "api_keys": ["ark-xxxxx"],
+  "chat_model": "ep-xxxxxxxx",
+  "embed_model": "ep-xxxxxxxx",
+  "embed_dim": 2048,
+  "min_score": 0.25,
+  "dedup_threshold": 0.9
+}
+```
+
+| 字段 | 说明 |
+|---|---|
+| `api_base` | chat 和 embedding 共用一个 provider |
+| `api_keys` | 数组，轮换使用（减少单 key 限流） |
+| `chat_model` | 整理记忆用 |
+| `embed_model` | 向量化用；**留空则不启用语义检索**（退回纯关键词，更快） |
+| `embed_dim` | 向量维度，火山 embedding-vision 是 2048 |
+| `min_score` | 检索结果的最低分，低于这个丢弃（默认 0.25） |
+| `dedup_threshold` | 整理时判"语义重复"的余弦阈值（默认 0.9） |
+
+**环境变量可以覆盖配置文件**（方便临时测试）：
+
+```
+MEMORY_API_KEYS / MEMORY_CHAT_MODEL / MEMORY_EMBED_MODEL / MEMORY_EMBED_DIM / MEMORY_MIN_SCORE
+MEMORY_NO_AUTO=1    关掉自动触发整理
+```
+
+### 火山方舟
+
+模型**必须走推理接入点**（`ep-xxxxx`），在控制台「在线推理 → 创建推理接入点」拿。
+直接填模型名会报 `InvalidEndpointOrModel.NotFound`。
+
+```
+chat   Doubao-Seed-2.0-mini 之类的轻量模型
+embed  Doubao-embedding-vision（多模态，2048 维）
+```
 
 ### 智谱 GLM（备选）
 
-```bash
-export MEMORY_API_BASE=https://open.bigmodel.cn/api/paas/v4
-export MEMORY_API_KEYS=key1,key2
-export MEMORY_CHAT_MODEL=glm-4.5-air
-export MEMORY_EMBED_MODEL=embedding-3
+```json
+{
+  "api_base": "https://open.bigmodel.cn/api/paas/v4",
+  "api_keys": ["your-key"],
+  "chat_model": "glm-4.5-air",
+  "embed_model": "embedding-3",
+  "embed_dim": 1024
+}
 ```
 
 GLM 的 embedding 要充值；火山有免费额度。
 
-### 其他参数
-
-| 变量 | 默认 | 说明 |
-|---|---|---|
-| `MEMORY_EMBED_DIM` | 2048 | 向量维度 |
-| `MEMORY_NO_AUTO` | — | 设 `1` 关掉自动触发整理（测试用） |
-
-**没有配 `MEMORY_EMBED_MODEL` 时**：不启用语义检索，退回纯关键词（更快、零依赖）。
-
-## 语义检索怎么工作
+## 语义检索怎么工作## 语义检索怎么工作
 
 ```
 关键词筛候选  ∪  向量全库 top 50
