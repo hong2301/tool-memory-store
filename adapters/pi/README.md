@@ -110,6 +110,43 @@ cp <仓库>/dist/memory.exe <角色目录>/.pi/memory/
 
 扩展只在接口变化时才需要换。
 
+## 权限限制（给别人用的角色必读）
+
+如果这个角色会被别人（微信、陌生人）使用，加两道闸：
+
+**① 启动参数只给只读工具**
+
+```bash
+pi --tools read,grep,find,ls,memory_add,memory_search
+```
+
+模型**看不到** `bash`/`write`/`edit`，也就不会被诱导去跑命令或改文件。
+
+**② 用 `guard.ts` 限制路径**
+
+pi 的 `read`/`grep`/`find` 本身不限制路径——`read C:/Windows/win.ini` 是合法的。
+所以需要一个 `tool_call` 拦截器：
+
+```ts
+pi.on("tool_call", async (event) => {
+  if (!ALLOWED.has(event.toolName)) return { block: true, reason: "..." };
+  // 检查 event.input.path 是否在 process.cwd() 之内
+  if (!inside(event.input.path)) return { block: true, reason: "..." };
+});
+```
+
+完整的实现见 `../roles/cat/guard.ts`（如果用的是那个仓库布局）。
+
+**③ 记忆不做隔离**
+
+`memory_search` 会把这个库里所有相关内容返回给模型。
+如果记忆里有私密信息，任何跟这个角色聊天的人都能问出来。
+
+要隔离的话，两种做法：
+
+- 记忆表加 `visibility` 字段，`private` 只在特定渠道返回
+- 或者给外部使用者单独开一个实例（独立目录 + 独立库）
+
 ## 已知限制
 
 | 限制 | 说明 |

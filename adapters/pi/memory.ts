@@ -23,6 +23,18 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 
 const DEBUG = process.env.MEMORY_DEBUG === "1";
+let LOG_FILE = "";
+
+function trace(msg: string) {
+  if (!LOG_FILE) return;
+  try {
+    require("node:fs").appendFileSync(
+      LOG_FILE,
+      `[${new Date().toISOString()}] ${msg}
+`,
+    );
+  } catch { /* ignore */ }
+}
 const TOP = Number(process.env.MEMORY_TOP ?? 5) || 5;
 const DATA_SUBDIR = path.join(".pi", "memory");
 
@@ -79,40 +91,66 @@ export default function memoryExtension(pi: any) {
     return;
   }
 
+  LOG_FILE = path.join(dataDir, "extension.log");
+  trace(`扩展启用 dataDir=${dataDir} bin=${binPath(dataDir)}`);
+
   /** 本会话已经注入过的记忆 id */
   const injected = new Set<number>();
 
   pi.on("before_agent_start", async (event: any) => {
-    if (event?.messageType !== "user") return;
-    const prompt: string = event?.prompt ?? "";
-    if (prompt.trim().length < 2) return;
+    // 用户打字是 "user"；agent_send / pi.sendMessage 进来的是 "custom"，两者都要处理
+    let prompt = "";
+    if (event?.messageType === "user") {
+      prompt = String(event?.prompt ?? "");
+    } else if (event?.messageType === "custom") {
+      const c = event?.message?.content;
+      prompt = typeof c === "string" ? c : Array.isArray(c)
+        ? c.map((x: any) => (typeof x === "string" ? x : x?.text ?? "")).join(" ")
+        : "";
+    } else {
+      trace(`跳过：未知 messageType=${event?.messageType}`);
+      return;
+    }
+    trace(`before_agent_start messageType=${event?.messageType} promptLen=${prompt.length}`);
+    if (prompt.trim().length < 2) {
+      trace("  跳过：prompt 太短");
+      return;
+    }
 
-    const args = ["query", prompt, "--top", String(TOP), "--plain"];
+    // 用 JSON 输出（需要 id 做去重），注入时只保留 content
+    const args = ["query", prompt, "--top", String(TOP)];
     if (injected.size > 0) {
       args.push("--exclude", [...injected].join(","));
     }
 
-    let out = "";
+    let raw = "";
     try {
-      out = run(args, dataDir);
+      raw = run(args, dataDir);
     } catch (e) {
-      if (DEBUG) console.error(`[memory] 检索失败：${String(e)}`);
+      trace(`  检索失败：${String(e)}`);
       return;
     }
-    if (!out.trim() || out.includes("（无相关记忆）")) return;
 
-    for (const id of extractIds(out)) injected.add(id);
-    if (DEBUG) {
-      console.error(`[memory] 注入 ${injected.size} 条累计（本轮命中见下）\n${out}`);
+    let rows: any[] = [];
+    try {
+      rows = JSON.parse(raw);
+    } catch {
+      trace("  检索结果不是 JSON，跳过");
+      return;
     }
+    if (!Array.isArray(rows) || rows.length === 0) {
+      trace("  跳过：没有命中");
+      return;
+    }
+
+    const ids = rows.map((r) => Number(r.id)).filter((n) => Number.isFinite(n));
+    for (const id of ids) injected.add(id);
+    trace(`  注入 ids=${JSON.stringify(ids)} 累计=${injected.size}`);
 
     return {
       message: {
         customType: "memory-context",
-        content:
-          "## 相关记忆（来自本地记忆库，按相关度排序）\n\n" +
-          out.trim() +
-          "\n\n相关就用，不相关忽略。需要更多可以调 memory_search。",
+        content: "## 记忆\n" + rows.map((r) => `- ${String(r.content ?? "").trim()}`).join("\n"),
         display: true,
       },
     };
@@ -180,7 +218,9 @@ export default function memoryExtension(pi: any) {
       try {
         const out = run(["query", q, "--top", String(limit), "--plain"], dataDir);
         // 手动查到的也算已注入，避免下一轮自动注入重复
-        for (const id of extractIds(out)) injected.add(id);
+    const injectedNow = extractIds(out);
+    for (const id of injectedNow) injected.add(id);
+    trace(`  注入 ids=${JSON.stringify(injectedNow)} 累计=${injected.size}`);
         return {
           content: [{ type: "text", text: out.trim() || `没找到和「${q}」相关的记忆` }],
           details: {},
