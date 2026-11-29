@@ -230,7 +230,7 @@ embed  Doubao-embedding-vision（多模态，2048 维）
 
 GLM 的 embedding 要充值；火山有免费额度。
 
-## 语义检索怎么工作## 语义检索怎么工作
+## 语义检索怎么工作
 
 ```
 关键词筛候选  ∪  向量全库 top 50
@@ -271,7 +271,7 @@ GLM 的 embedding 要充值；火山有免费额度。
 防护：读到 episode 后**立刻标 `processing`**，处理完才改 `consolidated`。
 否则 LLM 调用那 2~5 秒里，另一个进程也会读到同一条 pending，导致双写重复。
 
-## 扩展开发## 扩展开发
+## 扩展开发
 
 核心库只负责存取。**注入、触发时机、UI 这些属于适配层**，放在 `adapters/` 下按需实现。
 
