@@ -18,6 +18,9 @@ pub struct Memory {
     pub content: String,
     pub importance: i64,
     pub tags: Option<String>,
+    /// 来源：chat / diary / manual。决定默认权重和规则适用范围。
+    #[serde(default)]
+    pub source: String,
     pub created_at: String,
     pub accessed_at: String,
     pub access_count: i64,
@@ -134,6 +137,37 @@ impl Db {
             let _ = conn.execute("ALTER TABLE memory ADD COLUMN vector BLOB", []);
         }
 
+        // source：这条记忆从哪来。决定了它在检索里的默认权重，
+        // 也决定了「客观特征保护」这类规则要不要生效。
+        //   chat    聊天整理（importance 2-3）
+        //   diary   日记整理（importance 4-5，灵魂）
+        //   manual  手动写的 / 猫自己 memory_add（importance ≤ 3）
+        let has_source: bool = {
+            let mut ok = false;
+            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(memory)") {
+                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
+                    for name in rows.flatten() {
+                        if name == "source" {
+                            ok = true;
+                        }
+                    }
+                }
+            }
+            ok
+        };
+        if !has_source {
+            let _ = conn.execute(
+                "ALTER TABLE memory ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'",
+                [],
+            );
+            // 迁移：老库里没有 from_episode 的都是手写/工具写入的，
+            // 标成 manual 比 chat 准。从 episode 整理出来的保持 chat。
+            let _ = conn.execute(
+                "UPDATE memory SET source = 'manual' WHERE from_episode IS NULL",
+                [],
+            );
+        }
+
         let db = Db {
             conn,
             root: root.to_path_buf(),
@@ -178,12 +212,13 @@ impl Db {
         tags: Option<&str>,
         importance: i64,
         from_episode: Option<i64>,
+        source: &str,
     ) -> Result<i64> {
         let now = now_iso();
         self.conn.execute(
-            "INSERT INTO memory(content, importance, tags, created_at, accessed_at, from_episode)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5)",
-            params![content, importance, tags, now, from_episode],
+            "INSERT INTO memory(content, importance, tags, created_at, accessed_at, from_episode, source)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
+            params![content, importance, tags, now, from_episode, source],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
@@ -192,7 +227,7 @@ impl Db {
         let mut m = self
             .conn
             .query_row(
-                "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
                    FROM memory WHERE id = ? AND stale = 0",
                 params![id],
                 row_to_memory,
@@ -209,7 +244,7 @@ impl Db {
         match tag {
             Some(t) => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                    "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
                        FROM memory
                       WHERE stale = 0 AND (',' || COALESCE(tags,'') || ',') LIKE ?
                       ORDER BY created_at DESC LIMIT ?",
@@ -221,7 +256,7 @@ impl Db {
             }
             None => {
                 let mut stmt = self.conn.prepare(
-                    "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+                    "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
                        FROM memory WHERE stale = 0 ORDER BY created_at DESC LIMIT ?",
                 )?;
                 let rows = stmt.query_map(params![limit], row_to_memory)?;
@@ -514,10 +549,11 @@ fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
         content: r.get(1)?,
         importance: r.get(2)?,
         tags: r.get(3)?,
-        created_at: r.get(4)?,
-        accessed_at: r.get(5)?,
-        access_count: r.get(6)?,
-        from_episode: r.get(7)?,
+        source: r.get(4)?,
+        created_at: r.get(5)?,
+        accessed_at: r.get(6)?,
+        access_count: r.get(7)?,
+        from_episode: r.get(8)?,
         attachments: Vec::new(),
         score: None,
     })

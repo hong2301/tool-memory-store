@@ -107,6 +107,64 @@ const PROMPT_RULES: &str = r#"规则：
 
 如果整段都不值得记，只输出 NONE。"#;
 
+/// 日记整理的 prompt。
+///
+/// 和聊天整理的区别：
+///   · 输入是主人写的第一人称日记（主人保证质量，不在这里做人称检测/转换）
+///   · 提炼的本质是「事件 → 特征」：今天做了什么 → 我是什么样
+///   · 重要度只给 4 和 5 两档（见谓词），保 5 的稀缺性
+const DIARY_SYSTEM: &str = "你是一个记忆提炼器。从日记里提炼出这只猫自己的、持久的特征。
+只输出结果，不要解释。";
+
+const DIARY_RULES: &str = r#"规则：
+1. 输入是主人以第一人称写的日记，讲的是同一只猫。
+2. 提炼「事件 → 特征」：今天做了什么 → 我是什么样的人/猫。
+   例：「我今天在纸箱里睡了一下午」→「我喜欢纸箱，能睡一下午」
+3. 只保留会一直成立的。一次性的事（今天吃了什么、今天去了哪）不记。
+4. 保留具体细节——「叫都叫不动」比「喜欢纸箱」有味道得多。
+5. 整篇一起看，注意上下文。不要逐句提炼，那样会失真。
+   例：「今天躲在床底下一整天」单看会变成「我喜欢床底」，
+   但如果前后文写着「家里来了客人」，就该是「有客人我会躲起来」。
+6. **写了变化就保留变化**。日记里出现「以前…现在…」「不再…」「开始…了」
+   这类转变，要把转变本身提炼出来，不要只记当前状态。
+   例：「我不太去纸箱睡了，现在喜欢趴腿上」
+   →「我以前爱睡纸箱，现在更喜欢趴在泰运长临腿上」
+   转变本身也是灵魂的一部分，丢了就只剩一个没有来路的现状。
+7. 一条只讲一件事，不超过 60 字。
+8. 每条独立可读，不用「这个」「那个」指代。
+
+输出格式（每行一条）：
+<重要度 4 或 5>|<标签,逗号分隔>|<完整句子>
+
+重要度只有两档：
+5 = 核心特征：不会变的（毛色、品种、生日），或反复出现的（最突出的性格、最固定的习惯）
+4 = 其他持久特征：会变但慢的，或只出现过一两次的（喜欢某个玩具、怕某种声音、跟谁更亲近）
+
+底线：不低于 4。
+
+示例：
+输入：
+2026-11-20
+我今天又在纸箱里睡了整个下午，叫都叫不动。晚上泰运长临煮了鸡胸肉，我吃得特别快。
+2026-11-22
+家里来了客人，我躲在床底下待了一整天。客人走了才敢出来。
+
+输出：
+5|习惯|我喜欢纸箱，能在里面睡一下午，叫都叫不动
+4|饮食|我喜欢鸡胸肉，吃得很快
+5|性格|有客人来我会躲起来，等客人走了才出来
+
+如果整篇都不值得记，只输出 NONE。"#;
+
+/// 日记里的日期（可选）：拼到正文开头，让模型知道是什么时候的事。
+fn diary_with_date(date: Option<&str>, text: &str) -> String {
+    match date {
+        Some(d) if !d.trim().is_empty() => format!("{}
+{}", d.trim(), text),
+        _ => text.to_string(),
+    }
+}
+
 /// 调一次模型，返回提炼出的 (重要度, 标签, 内容) 列表。
 fn extract(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, String)>> {
     let text = truncate_chars(content, EPISODE_MAX_CHARS);
@@ -120,6 +178,62 @@ fn extract(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, S
         ],
         "temperature": 0.3,
         "max_tokens": 2000,
+        "thinking": {"type": "disabled"}
+    });
+
+    let url = format!("{}/chat/completions", cfg.base_url.trim_end_matches('/'));
+
+    // 429 / 5xx 换 key 重试；401/403 余额或鉴权问题不重试
+    let mut last_err = String::new();
+    for attempt in 0..3u32 {
+        let key = next_key_cfg(cfg);
+        let r = ureq::post(&url)
+            .set("Authorization", &format!("Bearer {key}"))
+            .set("Content-Type", "application/json")
+            .timeout(std::time::Duration::from_secs(90))
+            .send_json(body.clone());
+
+        match r {
+            Ok(resp) => {
+                let v: serde_json::Value = resp
+                    .into_json()
+                    .map_err(|e| anyhow!("响应不是 JSON：{e}"))?;
+                let text = v["choices"][0]["message"]["content"]
+                    .as_str()
+                    .ok_or_else(|| anyhow!("响应里没有 content：{}", v))?;
+                return Ok(parse_extracted(&clean_output(text)));
+            }
+            Err(ureq::Error::Status(code, resp)) => {
+                let body_txt = resp.into_string().unwrap_or_default();
+                last_err = format!("HTTP {code}: {}", body_txt.chars().take(200).collect::<String>());
+                let retryable = code == 429 || (500..600).contains(&code);
+                if !retryable {
+                    return Err(anyhow!("{last_err}"));
+                }
+                std::thread::sleep(std::time::Duration::from_secs(2 + attempt as u64 * 2));
+            }
+            Err(e) => {
+                last_err = format!("{e}");
+                std::thread::sleep(std::time::Duration::from_secs(2));
+            }
+        }
+    }
+    Err(anyhow!("重试 3 次仍失败：{last_err}"))
+}
+
+/// 日记整理专用：prompt 不同，但 LLM 调用逻辑一致。
+fn extract_diary(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, String)>> {
+    let text = truncate_chars(content, EPISODE_MAX_CHARS);
+    let user = format!("{}\n\n---\n\n以下是需要提炼的文本：\n\n{}", DIARY_RULES, text);
+
+    let body = json!({
+        "model": cfg.model,
+        "messages": [
+            {"role": "system", "content": DIARY_SYSTEM},
+            {"role": "user", "content": user}
+        ],
+        "temperature": 0.3,
+        "max_tokens": 3000,
         "thinking": {"type": "disabled"}
     });
 
@@ -534,7 +648,7 @@ pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Re
                         continue;
                     }
                 }
-                let id = db.memory_add(&content, tags.as_deref(), importance, None)?;
+                let id = db.memory_add(&content, tags.as_deref(), importance, None, "chat")?;
                 if let Some(d) = dedup {
                     if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
                         let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
@@ -632,4 +746,176 @@ pub fn maybe_trigger(db: &Db, data_dir: &Path) {
     }
 
     let _ = cmd.spawn();
+}
+
+// ─────────────────────────────────────────────────────────────────────────
+// 日记整理：主人写的日记 → 这只猫自己的持久特征（"灵魂"）
+//
+// 和 consolidate 的区别：
+//   · 输入不是 episode 表，是一段直接给进来的文本（原文用户自己保存，不落盘）
+//   · prompt 不同（事件 → 特征，importance 只给 4-5）
+//   · 写入时 source='diary'
+//   · 其余的 MERGE / 去重逻辑完全复用
+// ─────────────────────────────────────────────────────────────────────────
+
+/// 日记整理的结果统计。
+pub struct DiaryStats {
+    pub extracted: usize,
+    pub written: usize,
+    pub merged: usize,
+    pub skipped: usize,
+}
+
+/// 把一段日记整理进记忆库。
+///
+/// `dry_run` 为 true 时只提炼 + 判断，不写库。
+pub fn run_diary(
+    db: &Db,
+    cfg: &LlmConfig,
+    dedup: Option<&Dedup>,
+    text: &str,
+    date: Option<&str>,
+    dry_run: bool,
+    verbose: bool,
+) -> Result<DiaryStats> {
+    let body = diary_with_date(date, text);
+    if body.trim().is_empty() {
+        return Ok(DiaryStats { extracted: 0, written: 0, merged: 0, skipped: 0 });
+    }
+
+    let mut items = extract_diary(cfg, &body)?;
+    // importance 只给 4-5 两档，低于 4 抬到 4（日记整理不产生"噪音层"）
+    for it in items.iter_mut() {
+        it.0 = it.0.clamp(4, 5);
+    }
+    let extracted = items.len();
+
+    if verbose {
+        eprintln!("  提炼出 {} 条", extracted);
+        for (imp, tags, c) in &items {
+            eprintln!("    [{}] {} ({})", imp, c, tags.as_deref().unwrap_or("-"));
+        }
+    }
+
+    if dry_run {
+        return Ok(DiaryStats { extracted, written: 0, merged: 0, skipped: 0 });
+    }
+
+    // ── MERGE：找相关的旧记忆，让模型判断 NEW / MERGE / UPDATE / SKIP
+    let mut relate: Vec<(i64, String)> = Vec::new();
+    if let Some(d) = dedup {
+        for (_, _, content) in &items {
+            if let Some(v) = crate::embed::embed(d.cfg, d.keys, content).ok() {
+                for (id, bytes) in db.memory_vectors().unwrap_or_default() {
+                    let cos = crate::embed::cosine(&v, &crate::embed::from_bytes(&bytes));
+                    if cos >= 0.75 && !relate.iter().any(|(i, _)| *i == id) {
+                        if let Ok(Some(m)) = db.memory_get(id) {
+                            relate.push((id, m.content));
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let mut merged = 0usize;
+    let mut skipped = 0usize;
+
+    if !relate.is_empty() {
+        match plan_ops(cfg, &items, &relate) {
+            Ok(ops) => {
+                if verbose {
+                    eprintln!("  发现 {} 条相关旧记忆，模型判断：{} 个操作", relate.len(), ops.len());
+                }
+                for op in ops {
+                    match op {
+                        Op::New(c) => {
+                            items.retain(|(_, _, x)| x != &c);
+                        }
+                        Op::Merge(id, content) => {
+                            if db.memory_update(id, &content).is_ok() {
+                                if let Some(d) = dedup {
+                                    if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
+                                        let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                                    }
+                                }
+                                merged += 1;
+                                if verbose {
+                                    eprintln!("  合并 #{}: {}", id, content);
+                                }
+                            }
+                            items.retain(|(_, _, x)| x != &content);
+                        }
+                        Op::Update(id, content) => {
+                            if db.memory_update(id, &content).is_ok() {
+                                if let Some(d) = dedup {
+                                    if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
+                                        let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                                    }
+                                }
+                                merged += 1;
+                                if verbose {
+                                    eprintln!("  覆盖 #{}: {}", id, content);
+                                }
+                            }
+                            items.retain(|(_, _, x)| x != &content);
+                        }
+                        Op::Skip => {
+                            skipped += 1;
+                            if verbose {
+                                eprintln!("  丢弃（旧的更准）");
+                            }
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                if verbose {
+                    eprintln!("  判断失败（跳过改进，只新增）：{e}");
+                }
+            }
+        }
+    }
+
+    // ── 写入
+    let mut written = 0usize;
+    let mut batch: Vec<(String, i64)> = Vec::new();
+    for (importance, tags, content) in items {
+        if let Some(existing) = db.memory_find_same(&content)? {
+            db.memory_bump_importance(existing, 1)?;
+            skipped += 1;
+            if verbose {
+                eprintln!("  跳过重复（提升 #{}）", existing);
+            }
+            continue;
+        }
+        if let Some((_, id)) = batch.iter().find(|(prev, _)| jaccard(prev, &content) >= 0.7) {
+            db.memory_bump_importance(*id, 1)?;
+            skipped += 1;
+            continue;
+        }
+        if let Some(d) = dedup {
+            if let Some(existing) = d.find(db, &content) {
+                db.memory_bump_importance(existing, 1)?;
+                skipped += 1;
+                if verbose {
+                    eprintln!("  语义重复（提升 #{}）：{}", existing, content);
+                }
+                continue;
+            }
+        }
+        let id = db.memory_add(&content, tags.as_deref(), importance, None, "diary")?;
+        if let Some(d) = dedup {
+            if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
+                let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+            }
+        }
+        batch.push((content.clone(), id));
+        written += 1;
+        if verbose {
+            eprintln!("  + #{} [{}] {}", id, importance, content);
+        }
+    }
+
+    Ok(DiaryStats { extracted, written, merged, skipped })
 }

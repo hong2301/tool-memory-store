@@ -109,9 +109,18 @@ fn push_cjk_grams(s: &str, out: &mut Vec<String>) {
 /// 单条记忆的权重。
 ///
 /// `coverage` = 查询词被命中的比例（0~1）
+///
+/// 衰减（decay）是「多久没被检索到」，不是「内容有多旧」。
+/// 它防的是僵尸条目长期占位。但 importance=5 的记忆不衰减 ——
+/// 那些是灵魂锚点（毛色、生日、最固定的习惯），三个月没被问到
+/// 也不该掉到 importance 2 的新记忆后面。
 pub fn weight(importance: i64, access_count: i64, accessed_at: &str, coverage: f64) -> f64 {
     let imp = importance.clamp(1, 5) as f64;
-    let decay = (-std::f64::consts::LN_2 * days_since(accessed_at) / HALF_LIFE_DAYS).exp();
+    let decay = if importance >= 5 {
+        1.0
+    } else {
+        (-std::f64::consts::LN_2 * days_since(accessed_at) / HALF_LIFE_DAYS).exp()
+    };
     let freq = 1.0 + (1.0 + access_count as f64).ln();
     imp * decay * freq * coverage * 3.0
 }
@@ -144,7 +153,7 @@ pub fn search_with(
         .collect::<Vec<_>>()
         .join(" OR ");
     let sql = format!(
-        "SELECT id, content, importance, tags, created_at, accessed_at, access_count, from_episode
+        "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
            FROM memory
           WHERE stale = 0 AND ({})
           ORDER BY accessed_at DESC
@@ -163,10 +172,11 @@ pub fn search_with(
             content: r.get(1)?,
             importance: r.get(2)?,
             tags: r.get(3)?,
-            created_at: r.get(4)?,
-            accessed_at: r.get(5)?,
-            access_count: r.get(6)?,
-            from_episode: r.get(7)?,
+            source: r.get(4)?,
+            created_at: r.get(5)?,
+            accessed_at: r.get(6)?,
+            access_count: r.get(7)?,
+            from_episode: r.get(8)?,
             attachments: Vec::new(),
             score: None,
         })

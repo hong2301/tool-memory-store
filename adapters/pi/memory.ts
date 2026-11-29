@@ -35,6 +35,10 @@ function trace(msg: string) {
     );
   } catch { /* ignore */ }
 }
+/** 注入分组：灵魂条目最多几条、聊天记忆最多几条 */
+const SOUL_LIMIT = 3;
+const RECENT_LIMIT = 2;
+
 const TOP = Number(process.env.MEMORY_TOP ?? 5) || 5;
 const DATA_SUBDIR = path.join(".pi", "memory");
 
@@ -178,10 +182,31 @@ export default function memoryExtension(pi: any) {
 
     stageTurn(prompt);
 
+    // 分组注入：灵魂条目再多，也要给「最近的事」留位置。
+    //
+    // 不这么做的话，日记整理出的一百多条 importance 5 会把 top 5
+    // 全占满，聊天记忆永远进不来 —— 那它就只记得「我是谁」，
+    // 不记得「昨天谁找过我」。
+    const soul = rows.filter((r) => r?.source === "diary" || r?.source === "manual").slice(0, SOUL_LIMIT);
+    const recent = rows.filter((r) => r?.source === "chat").slice(0, RECENT_LIMIT);
+
+    const parts: string[] = [];
+    if (soul.length > 0) {
+      parts.push("### 我自己的事\n" + soul.map((r) => `- ${String(r.content ?? "").trim()}`).join("\n"));
+    }
+    if (recent.length > 0) {
+      parts.push("### 最近\n" + recent.map((r) => `- ${String(r.content ?? "").trim()}`).join("\n"));
+    }
+    // 兜底：分组后一条都没有（老数据没标 source）就退化回平铺
+    const body =
+      parts.length > 0
+        ? parts.join("\n\n")
+        : rows.map((r) => `- ${String(r.content ?? "").trim()}`).join("\n");
+
     return {
       message: {
         customType: "memory-context",
-        content: "## 记忆\n" + rows.map((r) => `- ${String(r.content ?? "").trim()}`).join("\n"),
+        content: "## 记忆\n\n" + body,
         display: true,
       },
     };

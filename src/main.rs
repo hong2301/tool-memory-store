@@ -123,6 +123,23 @@ enum Cmd {
         #[arg(long)]
         verbose: bool,
     },
+    /// 整理日记：主人写的日记 → 这只猫自己的持久特征（"灵魂"）
+    ///
+    /// 和 consolidate 的区别：输入不是 episode 表，是一段直接给的文本；
+    /// prompt 不同（事件→特征）；写进去的 importance 只给 4-5。
+    Diary {
+        /// 日记正文；省略或写 `-` 时从 stdin 读
+        text: Option<String>,
+        /// 这篇日记的日期（可选），会拼到正文开头
+        #[arg(long)]
+        date: Option<String>,
+        /// 只提炼看结果，不写库
+        #[arg(long)]
+        dry_run: bool,
+        #[arg(long)]
+        verbose: bool,
+    },
+
     /// 库自身的维护（不需要模型）
     Prune {
         #[arg(long)]
@@ -178,7 +195,7 @@ fn run() -> Result<()> {
             importance,
             attach,
         } => {
-            let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 5), None)?;
+            let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 3), None, "manual")?;
             let conf = Config::load(&dir);
             if let Some(cfg) = EmbedConfig::from_config(&conf) {
                 try_embed(&db, &cfg, &conf.api_keys, id, &content);
@@ -368,6 +385,70 @@ fn run() -> Result<()> {
             println!("{}", serde_json::json!({"written": n, "ok": true}));
         }
 
+        Cmd::Diary {
+            text,
+            date,
+            dry_run,
+            verbose,
+        } => {
+            let content = match text.as_deref() {
+                Some(s) if s != "-" => s.to_string(),
+                _ => {
+                    use std::io::Read;
+                    let mut s = String::new();
+                    std::io::stdin().read_to_string(&mut s)?;
+                    s
+                }
+            };
+            if content.trim().is_empty() {
+                return Err(anyhow!("日记是空的"));
+            }
+
+            let conf = Config::load(&dir);
+            let cfg = consolidate::LlmConfig::from_config(&conf)?;
+            let ecfg = EmbedConfig::from_config(&conf);
+            let dedup = ecfg.as_ref().map(|c| consolidate::Dedup {
+                cfg: c,
+                keys: &conf.api_keys,
+                threshold: conf.dedup_threshold,
+            });
+
+            match consolidate::run_diary(
+                &db,
+                &cfg,
+                dedup.as_ref(),
+                &content,
+                date.as_deref(),
+                dry_run,
+                verbose,
+            ) {
+                Ok(st) => {
+                    println!(
+                        "{}",
+                        serde_json::json!({
+                            "ok": true,
+                            "dry_run": dry_run,
+                            "extracted": st.extracted,
+                            "written": st.written,
+                            "merged": st.merged,
+                            "skipped": st.skipped,
+                        })
+                    );
+                    if dry_run {
+                        eprintln!("（dry-run，没有写库）");
+                    }
+                }
+                Err(e) => {
+                    // 整理失败时原文不一定还在（用户不存文件），
+                    // 所以把正文打到 stderr，至少能捞回来。
+                    eprintln!("整理失败：{e}");
+                    eprintln!("--- 下面是这篇日记的原文，可以重新喂一次 ---");
+                    eprintln!("{content}");
+                    return Err(e);
+                }
+            }
+        }
+
         Cmd::ConsolidateBg => {
             let pid = std::process::id();
             if !db.lock_acquire(pid)? {
@@ -476,7 +557,7 @@ fn run() -> Result<()> {
                 }
                 let imp = v["importance"].as_i64().unwrap_or(3).clamp(1, 5);
                 let tags = v["tags"].as_str();
-                db.memory_add(&content, tags, imp, None)?;
+                db.memory_add(&content, tags, imp, None, "manual")?;
                 n += 1;
             }
             println!("{}", serde_json::json!({"imported": n}));
