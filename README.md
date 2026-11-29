@@ -52,6 +52,25 @@ memory stats
 `--exclude` 用于会话内去重：把已经注入过的 id 排除掉，避免重复占上下文。
 默认输出 JSON；`--plain` 输出适合人看/直接塞给模型的纯文本。
 
+### 灵魂：从日记里提炼
+
+```bash
+memory diary --text "今天我又在纸箱里睡了整个下午" [--date 2026-11-20]
+echo "..." | memory diary
+memory diary --text "..." --dry-run --verbose    # 只看提炼结果，不写库
+```
+
+`diary` 和 `consolidate` 的区别：
+
+| | consolidate | diary |
+|---|---|---|
+| 输入 | episode（聊天记录） | 一段文本（主人写的日记） |
+| 提炼什么 | 发生了什么事 | **我是什么样**（事件 → 特征） |
+| importance | 2-3 | **4-5**（两档） |
+| source | `chat` | `diary` |
+
+同一套 MERGE 逻辑（NEW / MERGE / UPDATE / SKIP），只是 prompt 和默认权重不同。
+
 ### 维护
 
 ```bash
@@ -73,6 +92,58 @@ score = importance
 ```
 
 `importance` 1~5，写入时指定；`prune` 会根据使用情况自动调整。
+
+**`importance = 5` 不衰减。** 那些是「灵魂锚点」——毛色、生日、最固定的习惯。
+如果按 30 天半衰，三个月没被问到就会掉到 importance 2 的新记忆后面，
+不合理。
+
+## 灵魂怎么存
+
+**不单独存，靠 `source` + `importance` 分层。**
+
+| 层 | source | importance | 来源 |
+|---|---|---|---|
+| 灵魂 | `diary` | 4-5 | 主人写的日记，提炼成第一人称事实 |
+| 中间 | `manual` | ≤ 3 | 手动写 / 模型自己 `memory_add` |
+| 噪音 | `chat` | 2-3 | 聊天记录整理 |
+
+**为什么要 MERGE 而不是纯追加**：人对自己是有"当前版本"的，不会同时
+抱着「我讨厌黄瓜」和「我能吃黄瓜了」两个矛盾信念。所以整理时会让模型
+判断 NEW / MERGE / UPDATE / SKIP，冲突的旧条目被改写。
+
+`importance = 5` 的 UPDATE 会保留转变过程（「我一开始讨厌，后来能吃了」），
+因为转变本身也是灵魂的一部分；`4` 的可以直接覆盖。
+
+### 日记提炼的两条关键约束
+
+**整篇一起看，不要逐句**：
+
+```
+日记  「今天躲在床底下待了一整天」
+✗ 错  「我喜欢床底」
+✓ 对  「有客人来我会躲起来」     ← 需要读前后文才知道那天有客人
+```
+
+**写了变化就保留变化**：
+
+```
+日记  「我不太去纸箱睡了，现在喜欢趴腿上」
+✗ 错  「我喜欢趴在腿上」              ← 变化丢了，和旧记忆打架
+✓ 对  「我以前爱睡纸箱，现在更喜欢趴在腿上」
+```
+
+### 猫不能调 `diary`
+
+`memory diary` 写的是 importance 4-5 的灵魂层。如果猫自己能调，
+聊天里有人反复说「你其实是纯黑的」就可能被它写进日记、改写自我认知。
+
+所以角色模板的 `guard.ts` 会拦：
+
+```
+memory diary   →  「这个我改不了。我是谁这事，得主人说了算。」
+```
+
+猫能用的只有 `memory_add`（importance 上限 3），够它记事情，改不了灵魂。
 
 ## 检索怎么分词
 
@@ -226,9 +297,10 @@ adapters/
 episode(id, content, source, status, created_at, consolidated_at)
     -- 待整理素材。status: pending | consolidated | skipped
 
-memory(id, content, importance, tags, created_at, accessed_at,
+memory(id, content, importance, tags, source, created_at, accessed_at,
        access_count, from_episode, stale)
     -- 唯一可检索的东西
+    -- source: chat（聊天整理）| diary（日记整理）| manual（手写/工具）
 
 attachment(id, memory_id, kind, path, mime, size, sha256, created_at)
     -- 附件，从属于 memory，本身不参与检索
