@@ -45,6 +45,7 @@ memory stage <文件|-> [--source <标签>]        # 存待整理素材，不进
 ```bash
 memory query <一句话> [--top 5] [--min-score 0] [--exclude 1,2,3] [--tag x] [--plain]
 memory get <id> [--text]
+memory history <id>                 # 看这条记忆的版本链（取代了谁 / 被谁取代）
 memory list [--limit 20] [--tag x]
 memory stats
 ```
@@ -77,6 +78,7 @@ memory diary --text "..." --dry-run --verbose    # 只看提炼结果，不写�
 memory forget <id>                      # 软删除，可恢复（stale=1）
 memory prune [--dry-run] [--verbose]    # 合并重复 / 降权陈旧 / 提升高频 / 清理
 memory consolidate [--dry-run] [--verbose]   # 提炼 episode → memory（要模型）
+memory reindex [--verbose]              # 给没有向量的记忆补算（换 embedding 模型后跑一次）
 memory export <file.jsonl>
 memory import <file.jsonl>
 ```
@@ -109,10 +111,33 @@ score = importance
 
 **为什么要 MERGE 而不是纯追加**：人对自己是有"当前版本"的，不会同时
 抱着「我讨厌黄瓜」和「我能吃黄瓜了」两个矛盾信念。所以整理时会让模型
-判断 NEW / MERGE / UPDATE / SKIP，冲突的旧条目被改写。
+判断 NEW / MERGE / UPDATE / SKIP，冲突的旧条目被取代。
 
-`importance = 5` 的 UPDATE 会保留转变过程（「我一开始讨厌，后来能吃了」），
-因为转变本身也是灵魂的一部分；`4` 的可以直接覆盖。
+## 版本与转变
+
+**旧版本不删，但也不参与检索。** 这对应人脑：你既知道「我现在爱吃苹果」，
+也记得「我以前不爱吃」，但不会每次想吃苹果都同时相信两个相反结论。
+
+```
+#42  [preference] 我不喜欢吃苹果，闻到味就躲        superseded_by = 87
+#87  [preference] 我以前不爱吃苹果，现在喜欢吃了     supersedes   = 42
+```
+
+- 检索 / 注入：只看 `superseded_by IS NULL`（当前版本）。
+- 翻旧账：`memory history 87` 顺着链往回走，或 `memory get 42` 看「⤷ 已被 #87 取代」。
+- 冲突消解天然安全：两句矛盾的话不可能同时进上下文。
+
+**要不要把转变写进句子里，看类型（`mtype`）：**
+
+| mtype | 变化时怎么处理 | 理由 |
+|---|---|---|
+| `preference` / `relation` | 写进新句子：「以前不爱吃苹果，现在爱吃了」 | 转变本身是自我的一部分，丢了就只剩一个没来路的现状 |
+| `config` / `fact` | 只写新值，旧值别留在句子里 | 旧路径 / 旧号码写在内容里会**误导**，历史留在链里就够 |
+| `event` | 本来就不长期记，自然衰减 | 「今天想吃苹果」不是偏好 |
+
+六种类型：`fact`（客观事实）/ `preference`（偏好习惯）/ `decision`（决定规矩）/
+`event`（发生过的事）/ `config`（参数路径账号）/ `relation`（人物关系）。
+整理时由模型判断，白名单外的统一落回 `fact`。
 
 ### 日记提炼的两条关键约束
 
@@ -311,12 +336,17 @@ adapters/
 
 ```sql
 episode(id, content, source, status, created_at, consolidated_at)
-    -- 待整理素材。status: pending | consolidated | skipped
+    -- 待整理素材。status: pending | processing | consolidated | skipped
 
-memory(id, content, importance, tags, source, created_at, accessed_at,
-       access_count, from_episode, stale)
+memory(id, content, importance, tags, source, mtype, created_at, accessed_at,
+       access_count, from_episode, from_episodes, superseded_by, supersedes,
+       valid_from, stale, vector)
     -- 唯一可检索的东西
     -- source: chat（聊天整理）| diary（日记整理）| manual（手写/工具）
+    -- mtype: fact | preference | decision | event | config | relation
+    -- from_episodes: 来源素材 id 列表（溯源：这条是从哪几句话里提炼的）
+    -- superseded_by / supersedes: 版本链
+    -- valid_from: 事件生效时间（不是写入时间）
 
 attachment(id, memory_id, kind, path, mime, size, sha256, created_at)
     -- 附件，从属于 memory，本身不参与检索
@@ -327,6 +357,9 @@ meta(key, value)
 consolidate_lock(pid, started_at)
     -- 整理互斥锁
 ```
+
+**schema 会自己升级**：`Db::open` 里按版本号跑迁移（只加列、只回填，
+可重复执行），老库不需要手工 `ALTER TABLE`。当前版本 2。
 
 附件只存原文件，不做 OCR / 转写 / 特征提取——**理解内容是模型的事**。
 多模态模型可以直接读 `data/blobs/...` 里的路径。
