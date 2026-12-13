@@ -287,5 +287,31 @@ export default function memoryExtension(pi: any) {
     },
   });
 
+  pi.registerTool({
+    name: "memory_history",
+    label: "翻旧账",
+    description:
+      "看一条记忆的版本链：它取代了谁、又被谁取代。想确认「我以前是怎么想的」，或者想不通某条记忆为什么变了，用它。id 从 memory_search 结果里的 #12 里取。",
+    parameters: {
+      type: "object",
+      properties: {
+        id: { type: "number", description: "记忆 id" },
+      },
+      required: ["id"],
+    },
+    async execute(_id: string, params: any) {
+      const mid = Number(params?.id);
+      if (!Number.isFinite(mid)) {
+        return { content: [{ type: "text", text: "id 得是个数字" }], details: {} };
+      }
+      try {
+        const out = run(["history", String(mid)], dataDir);
+        return { content: [{ type: "text", text: out.trim() }], details: {} };
+      } catch (e) {
+        return { content: [{ type: "text", text: `翻不到：${String(e)}` }], details: {} };
+      }
+    },
+  });
+
   if (DEBUG) console.error(`[memory] 已启用，数据目录：${dataDir}`);
 }
