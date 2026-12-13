@@ -70,8 +70,9 @@ enum Cmd {
         text: String,
         #[arg(long, default_value_t = 5)]
         top: usize,
-        #[arg(long, default_value_t = 0.0)]
-        min_score: f64,
+        /// 结果最低分；不传则用 config.json 里的 min_score
+        #[arg(long)]
+        min_score: Option<f64>,
         /// 排除这些 id（逗号分隔），用于会话已注入去重
         #[arg(long)]
         exclude: Option<String>,
@@ -114,8 +115,9 @@ enum Cmd {
         #[arg(long)]
         source: Option<String>,
     },
-    /// 整理：episode → memory（需要模型）
+    /// 整理：episode → memory（需要模型）。一次连续消化多批，直到 pending 清空
     Consolidate {
+        /// dry-run 时列出全部 pending（默认只列一批）
         #[arg(long)]
         all: bool,
         #[arg(long)]
@@ -222,22 +224,19 @@ fn run() -> Result<()> {
                         .collect()
                 })
                 .unwrap_or_default();
+            let conf = Config::load(&dir);
             let opts = SearchOptions {
                 top,
-                min_score,
+                // 命令行显式给了就用命令行的（含显式 0），否则用配置里的阈值
+                min_score: min_score.unwrap_or(conf.min_score),
                 exclude: exclude_ids,
                 tag,
             };
-            let conf = Config::load(&dir);
             let cfg_opt = EmbedConfig::from_config(&conf);
             let sem = cfg_opt.as_ref().map(|c| Semantic {
                 cfg: c,
                 keys: &conf.api_keys,
             });
-            let mut opts = opts;
-            if conf.min_score > 0.0 {
-                opts.min_score = conf.min_score;
-            }
             let hits = search_with(&db, &text, &opts, sem.as_ref())?;
             db.memory_touch(&hits.iter().map(|m| m.id).collect::<Vec<_>>())?;
 
@@ -355,10 +354,11 @@ fn run() -> Result<()> {
             verbose,
         } => {
             let conf = Config::load(&dir);
-            let cfg = consolidate::LlmConfig::from_config(&conf)?;
             if dry_run {
-                let eps = db.episode_pending(if all { 1000 } else { 20 })?;
-                println!("待整理 episode：{} 条", eps.len());
+                // dry-run 只是列清单，不需要模型也不需要 key
+                let total = db.pending_count()?;
+                let eps = db.episode_pending(if all { total.max(1) } else { 20 })?;
+                println!("待整理 episode：{} 条（下面列 {} 条）", total, eps.len());
                 for e in &eps {
                     println!(
                         "  #{} [{}] {} 字",
@@ -369,6 +369,7 @@ fn run() -> Result<()> {
                 }
                 return Ok(());
             }
+            let cfg = consolidate::LlmConfig::from_config(&conf)?;
             let pid = std::process::id();
             if !db.lock_acquire(pid)? {
                 return Err(anyhow!("另一个整理进程正在跑"));
