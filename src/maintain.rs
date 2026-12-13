@@ -67,7 +67,8 @@ pub fn run(db: &Db, opts: &PruneOptions, verbose: bool) -> Result<PruneReport> {
                         eprintln!("  合并 #{} → #{}", id, keep_id);
                     }
                     if !opts.dry_run {
-                        db.memory_forget(id)?;
+                        // 不删，挂成「被取代」——重复的条目也是历史
+                        db.memory_link_superseded(id, keep_id)?;
                         db.memory_bump_importance(keep_id, 1)?;
                     }
                     report.merged += 1;

@@ -13,7 +13,7 @@ use serde_json::json;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
-use crate::db::{now_iso, same_utc_day, Db};
+use crate::db::{now_iso, same_utc_day, Db, NewMemory};
 
 /// 一次整理最多处理多少个 episode（防止一次跑太久）
 const EPISODE_BATCH: i64 = 20;
@@ -96,16 +96,27 @@ const PROMPT_RULES: &str = r#"规则：
 3. 只提炼确定的、以后可能用得上：事实、决定、偏好、踩坑经验、关键配置。
 4. 不提炼：寒暄、过程性讨论、临时状态、说完就过期的东西。
 5. 每条独立可读，不用「这个」「那个」「上面提到的」指代。
-6. 只输出结果行。不要解释、不要序号、不要 markdown、不要引号。
+6. **写了变化就保留变化**。文本里出现「以前…现在…」「不再…了」「开始…了」这类转变，
+   要把转变本身写进去：「以前不爱吃苹果，现在爱吃了」。只写结论会丢掉来路。
+   但如果是路径/账号/参数这类配置变了，只写新值，旧值写进去会误导。
+7. 只输出结果行。不要解释、不要序号、不要 markdown、不要引号。
 
 输出格式（每行一条）：
-<重要度1-5>|<标签,逗号分隔>|<完整句子>
+<重要度1-5>|<类型>|<标签,逗号分隔>|<完整句子>
 
 重要度：
 5 = 项目方向、不可逆决定、血泪教训
 4 = 关键配置、明确偏好、踩过的坑
 3 = 一般事实、约定
 2 = 边缘细节
+
+类型（只能从下面六个里挑一个，写不进去就选 fact）：
+fact       客观事实、可验证的信息
+preference 偏好、习惯、口味、喜好
+decision   定下来的决定、约定、规矩
+event      某个时间点发生的事
+config     参数、路径、账号、工具用法
+relation   人物关系、称呼、归属
 
 示例：
 输入：
@@ -115,10 +126,10 @@ const PROMPT_RULES: &str = r#"规则：
 用户：数据库不要放具体项目标签，这是模板。
 
 输出：
-5|技术选型|记忆库用 Rust 写，不做媒体处理
-5|数据模型|一切皆记忆，记忆即文本，图片录音算附件
-4|整理机制|整理在后台异步跑，每次调 CLI 时检查今天是否整理过
-4|项目定位|数据库不放具体项目标签，留作模板二次开发
+5|config|技术选型|记忆库用 Rust 写，不做媒体处理
+5|fact|数据模型|一切皆记忆，记忆即文本，图片录音算附件
+4|config|整理机制|整理在后台异步跑，每次调 CLI 时检查今天是否整理过
+4|decision|项目定位|数据库不放具体项目标签，留作模板二次开发
 
 如果整段都不值得记，只输出 NONE。"#;
 
@@ -149,11 +160,17 @@ const DIARY_RULES: &str = r#"规则：
 8. 每条独立可读，不用「这个」「那个」指代。
 
 输出格式（每行一条）：
-<重要度 4 或 5>|<标签,逗号分隔>|<完整句子>
+<重要度 4 或 5>|<类型>|<标签,逗号分隔>|<完整句子>
 
 重要度只有两档：
 5 = 核心特征：不会变的（毛色、品种、生日），或反复出现的（最突出的性格、最固定的习惯）
 4 = 其他持久特征：会变但慢的，或只出现过一两次的（喜欢某个玩具、怕某种声音、跟谁更亲近）
+
+类型（只能从下面三个里挑）：
+preference 喜好、习惯、怕的东西
+fact       自身特征：外貌、品种、生日、身体
+relation   跟谁亲近、跟谁疏远、怎么相处
+（日记里的一次性事件本来就不记，所以没有 event）
 
 底线：不低于 4。
 
@@ -165,9 +182,9 @@ const DIARY_RULES: &str = r#"规则：
 家里来了客人，我躲在床底下待了一整天。客人走了才敢出来。
 
 输出：
-5|习惯|我喜欢纸箱，能在里面睡一下午，叫都叫不动
-4|饮食|我喜欢鸡胸肉，吃得很快
-5|性格|有客人来我会躲起来，等客人走了才出来
+5|preference|习惯|我喜欢纸箱，能在里面睡一下午，叫都叫不动
+4|preference|饮食|我喜欢鸡胸肉，吃得很快
+5|preference|性格|有客人来我会躲起来，等客人走了才出来
 
 如果整篇都不值得记，只输出 NONE。"#;
 
@@ -181,7 +198,7 @@ fn diary_with_date(date: Option<&str>, text: &str) -> String {
 }
 
 /// 调一次模型，返回提炼出的 (重要度, 标签, 内容) 列表。
-fn extract(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, String)>> {
+fn extract(cfg: &LlmConfig, content: &str) -> Result<Vec<Item>> {
     let text = truncate_chars(content, EPISODE_MAX_CHARS);
     let user = format!("{}\n\n---\n\n以下是需要提炼的文本：\n\n{}", PROMPT_RULES, text);
 
@@ -237,7 +254,7 @@ fn extract(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, S
 }
 
 /// 日记整理专用：prompt 不同，但 LLM 调用逻辑一致。
-fn extract_diary(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<String>, String)>> {
+fn extract_diary(cfg: &LlmConfig, content: &str) -> Result<Vec<Item>> {
     let text = truncate_chars(content, EPISODE_MAX_CHARS);
     let user = format!("{}\n\n---\n\n以下是需要提炼的文本：\n\n{}", DIARY_RULES, text);
 
@@ -292,7 +309,28 @@ fn extract_diary(cfg: &LlmConfig, content: &str) -> Result<Vec<(i64, Option<Stri
     Err(anyhow!("重试 3 次仍失败：{last_err}"))
 }
 
-fn parse_extracted(text: &str) -> Vec<(i64, Option<String>, String)> {
+/// 提炼出来的一条候选记忆。
+#[derive(Debug, Clone)]
+struct Item {
+    importance: i64,
+    /// 语义类型：fact / preference / decision / event / config / relation
+    mtype: String,
+    tags: Option<String>,
+    content: String,
+}
+
+/// 模型偶尔会自己编类型，白名单外的统一落到 fact。
+fn normalize_mtype(s: &str) -> String {
+    const KINDS: [&str; 6] = ["fact", "preference", "decision", "event", "config", "relation"];
+    let s = s.trim().to_lowercase();
+    if KINDS.contains(&s.as_str()) {
+        s
+    } else {
+        "fact".to_string()
+    }
+}
+
+fn parse_extracted(text: &str) -> Vec<Item> {
     let mut out = Vec::new();
     for line in text.lines() {
         let line = line.trim();
@@ -308,17 +346,27 @@ fn parse_extracted(text: &str) -> Vec<(i64, Option<String>, String)> {
             continue;
         }
         let importance = parts[0].trim().parse::<i64>().unwrap_or(3).clamp(1, 5);
-        let tags = parts[1].trim();
-        let content = parts[2..].join("|").trim().to_string();
+        // 新格式 imp|type|tags|content；老格式（3 段）没有类型，当 fact
+        let (mtype, tags, content) = if parts.len() >= 4 {
+            (
+                normalize_mtype(parts[1]),
+                parts[2].trim(),
+                parts[3..].join("|"),
+            )
+        } else {
+            ("fact".to_string(), parts[1].trim(), parts[2..].join("|"))
+        };
+        let content = content.trim().to_string();
         if content.is_empty() {
             continue;
         }
-        let tags_opt = if tags.is_empty() {
-            None
-        } else {
-            Some(tags.to_string())
-        };
-        out.push((importance, tags_opt, content));
+        let tags = tags.trim();
+        out.push(Item {
+            importance,
+            mtype,
+            tags: if tags.is_empty() { None } else { Some(tags.to_string()) },
+            content,
+        });
     }
     out
 }
@@ -339,7 +387,9 @@ const MERGE_PROMPT: &str = r#"下面是对比：新提炼出的记忆 vs 库里�
 
 NEW    : 库里那条讲的是别的事，直接新增
 MERGE  : 和旧的是同一件事的不同方面/细节，合并成一条更完整的
-UPDATE : 旧的那条过时或不准确了，用新的替换
+UPDATE : 旧的那条过时或不准确了，用新的替换。
+         如果是偏好/关系的转变（以前…现在…），新内容要把转变写进去；
+         如果是配置/事实（路径、账号、参数），只写新值，旧值别留在句子里（会误导）
 SKIP   : 新的不如旧的准确，丢掉
 
 输出格式（每行一条，不要序号、不要解释）：
@@ -353,13 +403,13 @@ SKIP   : 新的不如旧的准确，丢掉
 
 fn plan_ops(
     cfg: &LlmConfig,
-    new_items: &[(i64, Option<String>, String)],
+    new_items: &[Item],
     old_items: &[(i64, String)],
 ) -> Result<Vec<Op>> {
     let new_list: String = new_items
         .iter()
         .enumerate()
-        .map(|(i, (_, _, c))| format!("{}. {}", i + 1, c))
+        .map(|(i, it)| format!("{}. {}", i + 1, it.content))
         .collect::<Vec<_>>()
         .join("
 ");
@@ -622,8 +672,8 @@ fn run_batch(
             // ── 记忆改进：找出和新内容相关的旧记忆，让模型判断 MERGE/UPDATE/NEW
             if let Some(d) = dedup {
                 let mut relate: Vec<(i64, String)> = Vec::new();
-                for (_, _, content) in &items {
-                    if let Some(v) = crate::embed::embed(d.cfg, d.keys, content).ok() {
+                for it in &items {
+                    if let Some(v) = crate::embed::embed(d.cfg, d.keys, &it.content).ok() {
                         for (id, bytes) in db.memory_vectors().unwrap_or_default() {
                             let cos = crate::embed::cosine(&v, &crate::embed::from_bytes(&bytes));
                             if cos >= 0.75 && !relate.iter().any(|(i, _)| *i == id) {
@@ -644,8 +694,8 @@ fn run_batch(
                                 match op {
                                     Op::New(c) => {
                                         // 用 c 替换掉同名的新条目内容
-                                        if let Some(slot) = items.iter_mut().find(|(_, _, x)| *x == c) {
-                                            slot.2 = c;
+                                        if let Some(slot) = items.iter_mut().find(|it| it.content == c) {
+                                            slot.content = c;
                                         }
                                     }
                                     Op::Merge(id, merged) => {
@@ -657,22 +707,42 @@ fn run_batch(
                                             }
                                         }
                                         // 从待写列表里去掉对应的新条目
-                                        items.retain(|(_, _, c)| !merged.contains(c.as_str()) || *c == merged);
+                                        items.retain(|it| !merged.contains(it.content.as_str()) || it.content == merged);
                                         if verbose {
                                             eprintln!("  合并 → #{}: {}", id, merged);
                                         }
                                     }
                                     Op::Update(id, updated) => {
-                                        db.memory_update(id, &updated)?;
-                                        if let Some(d) = dedup {
-                                            if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &updated) {
-                                                let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                                        // 用取代链，不覆盖：旧条目留着，以后能回答
+                                        // 「我以前是怎么认为的」
+                                        match db.memory_get(id)? {
+                                            Some(old) => {
+                                                let nm = NewMemory {
+                                                    content: &updated,
+                                                    tags: old.tags.as_deref(),
+                                                    importance: old.importance,
+                                                    source: &old.source,
+                                                    mtype: &old.mtype,
+                                                    from_episodes: old.from_episodes.as_deref(),
+                                                    valid_from: None,
+                                                };
+                                                let new_id = db.memory_supersede(id, &nm)?;
+                                                if let Some(d) = dedup {
+                                                    if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &updated) {
+                                                        let _ = db.memory_set_vector(new_id, &crate::embed::to_bytes(&v));
+                                                    }
+                                                }
+                                                if verbose {
+                                                    eprintln!("  覆盖 #{} → #{}", id, new_id);
+                                                }
+                                            }
+                                            None => {
+                                                if verbose {
+                                                    eprintln!("  覆盖失败：#{} 不存在", id);
+                                                }
                                             }
                                         }
-                                        items.retain(|(_, _, c)| !updated.contains(c.as_str()) || *c == updated);
-                                        if verbose {
-                                            eprintln!("  覆盖 #{}: {}", id, updated);
-                                        }
+                                        items.retain(|it| !updated.contains(it.content.as_str()) || it.content == updated);
                                     }
                                     Op::Skip => {
                                         if verbose {
@@ -691,7 +761,14 @@ fn run_batch(
                 }
             }
 
-            for (importance, tags, content) in items {
+            // 这一批的 episode id 就是这条记忆的溯源线索
+            let from_eps: String = included
+                .iter()
+                .map(|i| i.to_string())
+                .collect::<Vec<_>>()
+                .join(",");
+
+            for Item { importance, mtype, tags, content } in items {
                 // 完全相同的跳过，改为提升已有条目的权重
                 if let Some(existing) = db.memory_find_same(&content)? {
                     db.memory_bump_importance(existing, 1)?;
@@ -721,7 +798,16 @@ fn run_batch(
                         continue;
                     }
                 }
-                let id = db.memory_add(&content, tags.as_deref(), importance, None, "chat")?;
+                let nm = NewMemory {
+                    content: &content,
+                    tags: tags.as_deref(),
+                    importance,
+                    source: "chat",
+                    mtype: &mtype,
+                    from_episodes: Some(&from_eps),
+                    valid_from: None,
+                };
+                let id = db.memory_add(&nm)?;
                 if let Some(d) = dedup {
                     if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
                         let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
@@ -863,14 +949,20 @@ pub fn run_diary(
     let mut items = extract_diary(cfg, &body)?;
     // importance 只给 4-5 两档，低于 4 抬到 4（日记整理不产生"噪音层"）
     for it in items.iter_mut() {
-        it.0 = it.0.clamp(4, 5);
+        it.importance = it.importance.clamp(4, 5);
     }
     let extracted = items.len();
 
     if verbose {
         eprintln!("  提炼出 {} 条", extracted);
-        for (imp, tags, c) in &items {
-            eprintln!("    [{}] {} ({})", imp, c, tags.as_deref().unwrap_or("-"));
+        for it in &items {
+            eprintln!(
+                "    [{}] {} ({}, {})",
+                it.importance,
+                it.content,
+                it.mtype,
+                it.tags.as_deref().unwrap_or("-")
+            );
         }
     }
 
@@ -881,8 +973,8 @@ pub fn run_diary(
     // ── MERGE：找相关的旧记忆，让模型判断 NEW / MERGE / UPDATE / SKIP
     let mut relate: Vec<(i64, String)> = Vec::new();
     if let Some(d) = dedup {
-        for (_, _, content) in &items {
-            if let Some(v) = crate::embed::embed(d.cfg, d.keys, content).ok() {
+        for it in &items {
+            if let Some(v) = crate::embed::embed(d.cfg, d.keys, &it.content).ok() {
                 for (id, bytes) in db.memory_vectors().unwrap_or_default() {
                     let cos = crate::embed::cosine(&v, &crate::embed::from_bytes(&bytes));
                     if cos >= 0.75 && !relate.iter().any(|(i, _)| *i == id) {
@@ -907,7 +999,7 @@ pub fn run_diary(
                 for op in ops {
                     match op {
                         Op::New(c) => {
-                            items.retain(|(_, _, x)| x != &c);
+                            items.retain(|it| it.content != c);
                         }
                         Op::Merge(id, content) => {
                             if db.memory_update(id, &content).is_ok() {
@@ -921,21 +1013,33 @@ pub fn run_diary(
                                     eprintln!("  合并 #{}: {}", id, content);
                                 }
                             }
-                            items.retain(|(_, _, x)| x != &content);
+                            items.retain(|it| it.content != content);
                         }
                         Op::Update(id, content) => {
-                            if db.memory_update(id, &content).is_ok() {
-                                if let Some(d) = dedup {
-                                    if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
-                                        let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
+                            // 日记层的转变尤其要留痕：灵魂是怎么变的
+                            if let Ok(Some(old)) = db.memory_get(id) {
+                                let nm = NewMemory {
+                                    content: &content,
+                                    tags: old.tags.as_deref(),
+                                    importance: old.importance,
+                                    source: &old.source,
+                                    mtype: &old.mtype,
+                                    from_episodes: old.from_episodes.as_deref(),
+                                    valid_from: None,
+                                };
+                                if let Ok(new_id) = db.memory_supersede(id, &nm) {
+                                    if let Some(d) = dedup {
+                                        if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
+                                            let _ = db.memory_set_vector(new_id, &crate::embed::to_bytes(&v));
+                                        }
+                                    }
+                                    merged += 1;
+                                    if verbose {
+                                        eprintln!("  覆盖 #{} → #{}: {}", id, new_id, content);
                                     }
                                 }
-                                merged += 1;
-                                if verbose {
-                                    eprintln!("  覆盖 #{}: {}", id, content);
-                                }
                             }
-                            items.retain(|(_, _, x)| x != &content);
+                            items.retain(|it| it.content != content);
                         }
                         Op::Skip => {
                             skipped += 1;
@@ -957,7 +1061,7 @@ pub fn run_diary(
     // ── 写入
     let mut written = 0usize;
     let mut batch: Vec<(String, i64)> = Vec::new();
-    for (importance, tags, content) in items {
+    for Item { importance, mtype, tags, content } in items {
         if let Some(existing) = db.memory_find_same(&content)? {
             db.memory_bump_importance(existing, 1)?;
             skipped += 1;
@@ -981,7 +1085,16 @@ pub fn run_diary(
                 continue;
             }
         }
-        let id = db.memory_add(&content, tags.as_deref(), importance, None, "diary")?;
+        let nm = NewMemory {
+            content: &content,
+            tags: tags.as_deref(),
+            importance,
+            source: "diary",
+            mtype: &mtype,
+            from_episodes: None,
+            valid_from: None,
+        };
+        let id = db.memory_add(&nm)?;
         if let Some(d) = dedup {
             if let Ok(v) = crate::embed::embed(d.cfg, d.keys, &content) {
                 let _ = db.memory_set_vector(id, &crate::embed::to_bytes(&v));
@@ -1033,5 +1146,43 @@ mod tests {
     fn max_batches_env_override() {
         // 只验证默认值不会因为环境变量缺失而崩
         assert!(max_batches() >= 1);
+    }
+
+    #[test]
+    fn parse_new_format_has_type() {
+        let items = parse_extracted("4|preference|饮食|我以前不爱吃苹果，现在爱吃了");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].importance, 4);
+        assert_eq!(items[0].mtype, "preference");
+        assert_eq!(items[0].tags.as_deref(), Some("饮食"));
+        assert_eq!(items[0].content, "我以前不爱吃苹果，现在爱吃了");
+    }
+
+    #[test]
+    fn parse_old_format_falls_back_to_fact() {
+        // 老格式（模型没按新 prompt 输出）不能崩，也不能丢条目
+        let items = parse_extracted("3|技术选型|记忆库用 Rust 写");
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0].mtype, "fact");
+        assert_eq!(items[0].content, "记忆库用 Rust 写");
+    }
+
+    #[test]
+    fn parse_unknown_type_normalized() {
+        let items = parse_extracted("3|随便编的|标签|内容");
+        assert_eq!(items[0].mtype, "fact");
+    }
+
+    #[test]
+    fn parse_keeps_pipe_in_content() {
+        let items = parse_extracted("3|fact|t|a|b|c");
+        assert_eq!(items[0].content, "a|b|c");
+    }
+
+    #[test]
+    fn parse_skips_none_and_blank() {
+        assert!(parse_extracted("NONE").is_empty());
+        assert!(parse_extracted("").is_empty());
+        assert!(parse_extracted("只有两段|x").is_empty());
     }
 }

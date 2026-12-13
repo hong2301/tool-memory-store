@@ -6,7 +6,7 @@
 //! 所以用「bigram 切分 + LIKE + 命中计数」：
 //!   记忆库量级（几千到几万条）完全够用，中英文都准。
 
-use crate::db::{days_since, Db, Memory};
+use crate::db::{days_since, row_to_memory, Db, Memory, MEM_COLS};
 use crate::embed::{self, EmbedConfig};
 use anyhow::Result;
 
@@ -157,9 +157,9 @@ pub fn search_with(
         .collect::<Vec<_>>()
         .join(" OR ");
     let sql = format!(
-        "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
+        "SELECT {MEM_COLS}
            FROM memory
-          WHERE stale = 0 AND ({})
+          WHERE stale = 0 AND superseded_by IS NULL AND ({})
           ORDER BY accessed_at DESC
           LIMIT {}",
         where_clause, CANDIDATE_LIMIT
@@ -170,21 +170,7 @@ pub fn search_with(
     let param_refs: Vec<&dyn rusqlite::ToSql> =
         params.iter().map(|s| s as &dyn rusqlite::ToSql).collect();
 
-    let rows = stmt.query_map(param_refs.as_slice(), |r| {
-        Ok(Memory {
-            id: r.get(0)?,
-            content: r.get(1)?,
-            importance: r.get(2)?,
-            tags: r.get(3)?,
-            source: r.get(4)?,
-            created_at: r.get(5)?,
-            accessed_at: r.get(6)?,
-            access_count: r.get(7)?,
-            from_episode: r.get(8)?,
-            attachments: Vec::new(),
-            score: None,
-        })
-    })?;
+    let rows = stmt.query_map(param_refs.as_slice(), row_to_memory)?;
 
     let exclude: std::collections::HashSet<i64> = opts.exclude.iter().copied().collect();
     let mut hits: Vec<Memory> = Vec::new();
