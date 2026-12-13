@@ -15,7 +15,7 @@ use clap::{Parser, Subcommand};
 use std::path::PathBuf;
 
 use config::Config;
-use db::{now_iso, Db};
+use db::{now_iso, Db, NewMemory};
 use embed::EmbedConfig;
 use search::{search_with, SearchOptions, Semantic};
 
@@ -88,6 +88,8 @@ enum Cmd {
         #[arg(long)]
         text: bool,
     },
+    /// 看一条记忆的版本链：它取代了谁、又被谁取代
+    History { id: i64 },
     /// 列最近的记忆
     List {
         #[arg(long, default_value_t = 20)]
@@ -197,7 +199,16 @@ fn run() -> Result<()> {
             importance,
             attach,
         } => {
-            let id = db.memory_add(&content, tags.as_deref(), importance.clamp(1, 3), None, "manual")?;
+            let nm = NewMemory {
+                content: &content,
+                tags: tags.as_deref(),
+                importance: importance.clamp(1, 3),
+                source: "manual",
+                mtype: "fact",
+                from_episodes: None,
+                valid_from: None,
+            };
+            let id = db.memory_add(&nm)?;
             let conf = Config::load(&dir);
             if let Some(cfg) = EmbedConfig::from_config(&conf) {
                 try_embed(&db, &cfg, &conf.api_keys, id, &content);
@@ -246,9 +257,14 @@ fn run() -> Result<()> {
                 } else {
                     for m in &hits {
                         let tags = m.tags.as_deref().unwrap_or("");
-                        println!("[#{} {:.1}分{}] {}", m.id, m.score.unwrap_or(0.0),
+                        println!(
+                            "[#{} {:.1}分 {} {}] {}",
+                            m.id,
+                            m.score.unwrap_or(0.0),
+                            m.mtype,
                             if tags.is_empty() { String::new() } else { format!(" {}", tags) },
-                            m.content);
+                            m.content
+                        );
                         for a in &m.attachments {
                             println!("    {} {}", a.kind, a.path);
                         }
@@ -264,7 +280,16 @@ fn run() -> Result<()> {
         Cmd::Get { id, text: plain } => match db.memory_get(id)? {
             Some(m) => {
                 if plain {
-                    println!("#{} [{}] {}", m.id, m.importance, m.content);
+                    println!("#{} [{}] {} {}", m.id, m.importance, m.mtype, m.content);
+                    if let Some(s) = m.superseded_by {
+                        println!("  ⤷ 已被 #{} 取代", s);
+                    }
+                    if let Some(s) = m.supersedes {
+                        println!("  ⤶ 取代了 #{}（历史版本）", s);
+                    }
+                    if let Some(eps) = &m.from_episodes {
+                        println!("  来源 episode: {}", eps);
+                    }
                     for a in &m.attachments {
                         println!("  {} {} ({} B)", a.kind, a.path, a.size.unwrap_or(0));
                     }
@@ -278,14 +303,35 @@ fn run() -> Result<()> {
             }
         },
 
+        Cmd::History { id } => {
+            let chain = db.memory_chain(id)?;
+            if chain.is_empty() {
+                eprintln!("没有 #{}", id);
+                std::process::exit(2);
+            }
+            println!("#{} 共 {} 个版本（从旧到新）：", id, chain.len());
+            for m in &chain {
+                println!(
+                    "  #{:<4} {:<10} [{}] {} {}{}",
+                    m.id,
+                    m.valid_from.as_deref().unwrap_or(&m.created_at),
+                    m.importance,
+                    m.mtype,
+                    m.content,
+                    if m.superseded_by.is_some() { "  (已取代)" } else { "  (当前)" }
+                );
+            }
+        }
+
         Cmd::List { limit, tag } => {
             let items = db.memory_list(limit, tag.as_deref())?;
             for m in &items {
                 let tags = m.tags.as_deref().unwrap_or("");
                 println!(
-                    "#{:<5} [{}] {}{}",
+                    "#{:<5} [{}] {:<10} {}{}",
                     m.id,
                     m.importance,
+                    m.mtype,
                     m.content,
                     if tags.is_empty() { String::new() } else { format!("  ({})", tags) }
                 );
@@ -558,7 +604,20 @@ fn run() -> Result<()> {
                 }
                 let imp = v["importance"].as_i64().unwrap_or(3).clamp(1, 5);
                 let tags = v["tags"].as_str();
-                db.memory_add(&content, tags, imp, None, "manual")?;
+                let mtype = v["mtype"].as_str().unwrap_or("fact");
+                let source = v["source"].as_str().unwrap_or("manual");
+                let from_eps = v["from_episodes"].as_str();
+                let valid = v["valid_from"].as_str();
+                let nm = NewMemory {
+                    content: &content,
+                    tags,
+                    importance: imp,
+                    source,
+                    mtype,
+                    from_episodes: from_eps,
+                    valid_from: valid,
+                };
+                db.memory_add(&nm)?;
                 n += 1;
             }
             println!("{}", serde_json::json!({"imported": n}));

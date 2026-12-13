@@ -10,7 +10,7 @@ use rusqlite::{params, Connection, OptionalExtension};
 use serde::{Deserialize, Serialize};
 use std::path::{Path, PathBuf};
 
-pub const SCHEMA_VERSION: &str = "1";
+pub const SCHEMA_VERSION: &str = "2";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Memory {
@@ -25,10 +25,53 @@ pub struct Memory {
     pub accessed_at: String,
     pub access_count: i64,
     pub from_episode: Option<i64>,
+    /// 来源 episode 的 id 列表（逗号分隔）。
+    ///
+    /// 整理是把整批素材合起来提炼的，一条记忆可能综合了好几条 episode，
+    /// 所以没法只指到一条。这是唯一的溯源线索——「你是从哪知道的」。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub from_episodes: Option<String>,
+    /// 被哪条取代（新版本）。被取代的不再参与检索，但仍可查历史。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub superseded_by: Option<i64>,
+    /// 取代了哪条（旧版本）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub supersedes: Option<i64>,
+    /// 语义类型：fact / preference / decision / event / config / relation。
+    /// 不同类型该有不同的衰减和冲突规则。
+    #[serde(default = "default_mtype")]
+    pub mtype: String,
+    /// 事件时间（不是写入时间）。矛盾消解、时效判断都该看它。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub valid_from: Option<String>,
     #[serde(skip_serializing_if = "Vec::is_empty", default)]
     pub attachments: Vec<Attachment>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub score: Option<f64>,
+}
+
+fn default_mtype() -> String {
+    "fact".into()
+}
+
+/// memory 表的列清单。所有 SELECT 都用它，避免加列时漏改。
+pub const MEM_COLS: &str = "id, content, importance, tags, source, created_at, accessed_at, \
+                            access_count, from_episode, from_episodes, superseded_by, \
+                            supersedes, mtype, valid_from";
+
+/// 写入一条新记忆所需的字段。
+#[derive(Debug, Clone, Default)]
+pub struct NewMemory<'a> {
+    pub content: &'a str,
+    pub tags: Option<&'a str>,
+    pub importance: i64,
+    pub source: &'a str,
+    /// fact / preference / decision / event / config / relation
+    pub mtype: &'a str,
+    /// 来源 episode id 列表（逗号分隔），溯源用
+    pub from_episodes: Option<&'a str>,
+    /// 事件时间；None = 就是现在
+    pub valid_from: Option<&'a str>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -88,7 +131,13 @@ impl Db {
               accessed_at   TEXT    NOT NULL,
               access_count  INTEGER NOT NULL DEFAULT 0,
               from_episode  INTEGER,
+              from_episodes TEXT,
+              superseded_by INTEGER,
+              supersedes    INTEGER,
+              mtype         TEXT    NOT NULL DEFAULT 'fact',
+              valid_from    TEXT,
               stale         INTEGER NOT NULL DEFAULT 0,
+              source        TEXT    NOT NULL DEFAULT 'chat',
               vector        BLOB
             );
             CREATE INDEX IF NOT EXISTS idx_mem_accessed ON memory(accessed_at);
@@ -119,60 +168,14 @@ impl Db {
             "#,
         )?;
 
-        // 老库补 vector 列（语义检索用）
-        let has_vec: bool = {
-            let mut ok = false;
-            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(memory)") {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-                    for name in rows.flatten() {
-                        if name == "vector" {
-                            ok = true;
-                        }
-                    }
-                }
-            }
-            ok
-        };
-        if !has_vec {
-            let _ = conn.execute("ALTER TABLE memory ADD COLUMN vector BLOB", []);
-        }
-
-        // source：这条记忆从哪来。决定了它在检索里的默认权重，
-        // 也决定了「客观特征保护」这类规则要不要生效。
-        //   chat    聊天整理（importance 2-3）
-        //   diary   日记整理（importance 4-5，灵魂）
-        //   manual  手动写的 / 猫自己 memory_add（importance ≤ 3）
-        let has_source: bool = {
-            let mut ok = false;
-            if let Ok(mut stmt) = conn.prepare("PRAGMA table_info(memory)") {
-                if let Ok(rows) = stmt.query_map([], |r| r.get::<_, String>(1)) {
-                    for name in rows.flatten() {
-                        if name == "source" {
-                            ok = true;
-                        }
-                    }
-                }
-            }
-            ok
-        };
-        if !has_source {
-            let _ = conn.execute(
-                "ALTER TABLE memory ADD COLUMN source TEXT NOT NULL DEFAULT 'chat'",
-                [],
-            );
-            // 迁移：老库里没有 from_episode 的都是手写/工具写入的，
-            // 标成 manual 比 chat 准。从 episode 整理出来的保持 chat。
-            let _ = conn.execute(
-                "UPDATE memory SET source = 'manual' WHERE from_episode IS NULL",
-                [],
-            );
-        }
+        // 迁移：老库逐版本补列（幂等，新库已经建全就跳过）
+        migrate(&conn)?;
 
         let db = Db {
             conn,
             root: root.to_path_buf(),
         };
-        db.meta_set_once("schema_version", SCHEMA_VERSION)?;
+        db.meta_set("schema_version", SCHEMA_VERSION)?;
         Ok(db)
     }
 
@@ -206,32 +209,75 @@ impl Db {
 
     // ── memory ──────────────────────────────────────────────────────────
 
-    pub fn memory_add(
-        &self,
-        content: &str,
-        tags: Option<&str>,
-        importance: i64,
-        from_episode: Option<i64>,
-        source: &str,
-    ) -> Result<i64> {
+    pub fn memory_add(&self, m: &NewMemory) -> Result<i64> {
         let now = now_iso();
+        let valid = m.valid_from.unwrap_or(&now);
         self.conn.execute(
-            "INSERT INTO memory(content, importance, tags, created_at, accessed_at, from_episode, source)
-             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6)",
-            params![content, importance, tags, now, from_episode, source],
+            "INSERT INTO memory(content, importance, tags, created_at, accessed_at,
+                                source, mtype, from_episodes, valid_from)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8)",
+            params![
+                m.content,
+                m.importance,
+                m.tags,
+                now,
+                m.source,
+                m.mtype,
+                m.from_episodes,
+                valid
+            ],
         )?;
         Ok(self.conn.last_insert_rowid())
     }
 
+    /// 用新内容取代一条旧记忆，保留整条链。
+    ///
+    /// 不直接覆盖 `content`：覆盖了历史就没了，也没法回答
+    /// 「我以前是怎么认为的」。旧条目的 `superseded_by` 指向新条目，
+    /// 新条目的 `supersedes` 指回旧条目；检索默认只看未被取代的。
+    pub fn memory_supersede(&self, old_id: i64, m: &NewMemory) -> Result<i64> {
+        let tx = self.conn.unchecked_transaction()?;
+        let now = now_iso();
+        let valid = m.valid_from.unwrap_or(&now);
+        tx.execute(
+            "INSERT INTO memory(content, importance, tags, created_at, accessed_at,
+                                source, mtype, from_episodes, valid_from, supersedes)
+             VALUES (?1, ?2, ?3, ?4, ?4, ?5, ?6, ?7, ?8, ?9)",
+            params![
+                m.content,
+                m.importance,
+                m.tags,
+                now,
+                m.source,
+                m.mtype,
+                m.from_episodes,
+                valid,
+                old_id
+            ],
+        )?;
+        let new_id = tx.last_insert_rowid();
+        tx.execute(
+            "UPDATE memory SET superseded_by = ?1 WHERE id = ?2",
+            params![new_id, old_id],
+        )?;
+        tx.commit()?;
+        Ok(new_id)
+    }
+
+    /// 只建立取代关系，不写新条目（维护时合并重复用）。
+    pub fn memory_link_superseded(&self, dup_id: i64, keep_id: i64) -> Result<()> {
+        self.conn.execute(
+            "UPDATE memory SET superseded_by = ?1 WHERE id = ?2",
+            params![keep_id, dup_id],
+        )?;
+        Ok(())
+    }
+
     pub fn memory_get(&self, id: i64) -> Result<Option<Memory>> {
+        let sql = format!("SELECT {MEM_COLS} FROM memory WHERE id = ? AND stale = 0");
         let mut m = self
             .conn
-            .query_row(
-                "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
-                   FROM memory WHERE id = ? AND stale = 0",
-                params![id],
-                row_to_memory,
-            )
+            .query_row(&sql, params![id], row_to_memory)
             .optional()?;
         if let Some(ref mut mem) = m {
             mem.attachments = self.attachments_of(id)?;
@@ -243,22 +289,25 @@ impl Db {
         let mut out = Vec::new();
         match tag {
             Some(t) => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
-                       FROM memory
-                      WHERE stale = 0 AND (',' || COALESCE(tags,'') || ',') LIKE ?
-                      ORDER BY created_at DESC LIMIT ?",
-                )?;
+                let sql = format!(
+                    "SELECT {MEM_COLS} FROM memory
+                      WHERE stale = 0 AND superseded_by IS NULL
+                        AND (',' || COALESCE(tags,'') || ',') LIKE ?
+                      ORDER BY created_at DESC LIMIT ?"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![format!("%,{}%", t), limit], row_to_memory)?;
                 for r in rows {
                     out.push(r?);
                 }
             }
             None => {
-                let mut stmt = self.conn.prepare(
-                    "SELECT id, content, importance, tags, source, created_at, accessed_at, access_count, from_episode
-                       FROM memory WHERE stale = 0 ORDER BY created_at DESC LIMIT ?",
-                )?;
+                let sql = format!(
+                    "SELECT {MEM_COLS} FROM memory
+                      WHERE stale = 0 AND superseded_by IS NULL
+                      ORDER BY created_at DESC LIMIT ?"
+                );
+                let mut stmt = self.conn.prepare(&sql)?;
                 let rows = stmt.query_map(params![limit], row_to_memory)?;
                 for r in rows {
                     out.push(r?);
@@ -305,9 +354,10 @@ impl Db {
 
     /// 取所有未 stale 记忆的 (id, vector)，给语义重排用。
     pub fn memory_vectors(&self) -> Result<Vec<(i64, Vec<u8>)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, vector FROM memory WHERE stale = 0 AND vector IS NOT NULL")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, vector FROM memory
+              WHERE stale = 0 AND superseded_by IS NULL AND vector IS NOT NULL",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, Vec<u8>>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -318,9 +368,10 @@ impl Db {
 
     /// 还没算向量的记忆 id。
     pub fn memory_missing_vectors(&self) -> Result<Vec<(i64, String)>> {
-        let mut stmt = self
-            .conn
-            .prepare("SELECT id, content FROM memory WHERE stale = 0 AND vector IS NULL")?;
+        let mut stmt = self.conn.prepare(
+            "SELECT id, content FROM memory
+              WHERE stale = 0 AND superseded_by IS NULL AND vector IS NULL",
+        )?;
         let rows = stmt.query_map([], |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)))?;
         let mut out = Vec::new();
         for r in rows {
@@ -341,12 +392,60 @@ impl Db {
         Ok(())
     }
 
+    /// 取一条记忆的完整版本链（从最旧到最新）。
+    ///
+    /// 沿 `supersedes` 往回走到最早的祖先，再沿 `superseded_by` 往前走到最新。
+    /// 这就是「我以前是怎么认为的」。
+    pub fn memory_chain(&self, id: i64) -> Result<Vec<Memory>> {
+        let mut ids: Vec<i64> = Vec::new();
+
+        // 往回：找最早的祖先
+        let mut cur = Some(id);
+        while let Some(c) = cur {
+            if ids.contains(&c) {
+                break;
+            }
+            let m = match self.memory_get(c)? {
+                Some(m) => m,
+                None => break,
+            };
+            ids.push(c);
+            cur = m.supersedes;
+        }
+        ids.reverse();
+
+        // 往前：一直跟到最新的版本
+        let mut next = ids
+            .last()
+            .and_then(|last| self.memory_get(*last).ok().flatten())
+            .and_then(|m| m.superseded_by);
+        while let Some(n) = next {
+            if ids.contains(&n) {
+                break;
+            }
+            let m = match self.memory_get(n)? {
+                Some(m) => m,
+                None => break,
+            };
+            ids.push(n);
+            next = m.superseded_by;
+        }
+
+        let mut out = Vec::new();
+        for i in ids {
+            if let Some(m) = self.memory_get(i)? {
+                out.push(m);
+            }
+        }
+        Ok(out)
+    }
+
     /// 找一条内容完全相同（trim 后）的未标记记忆，用于整理时去重。
     pub fn memory_find_same(&self, content: &str) -> Result<Option<i64>> {
         Ok(self
             .conn
             .query_row(
-                "SELECT id FROM memory WHERE stale = 0 AND TRIM(content) = TRIM(?)",
+                "SELECT id FROM memory WHERE stale = 0 AND superseded_by IS NULL AND TRIM(content) = TRIM(?)",
                 params![content],
                 |r| r.get::<_, i64>(0),
             )
@@ -498,12 +597,31 @@ impl Db {
             }
             serde_json::Value::Object(map)
         };
+        let superseded: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM memory WHERE superseded_by IS NOT NULL",
+            [],
+            |r| r.get(0),
+        )?;
+        let by_type: serde_json::Value = {
+            let mut stmt = self.conn.prepare(
+                "SELECT mtype, COUNT(*) FROM memory WHERE stale = 0 AND superseded_by IS NULL GROUP BY mtype",
+            )?;
+            let mut map = serde_json::Map::new();
+            let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, i64>(1)?)))?;
+            for r in rows {
+                let (k, v) = r?;
+                map.insert(k, serde_json::json!(v));
+            }
+            serde_json::Value::Object(map)
+        };
         Ok(serde_json::json!({
             "data_dir": self.root.display().to_string(),
             "db": self.root.join("memory.db").display().to_string(),
             "schema_version": self.meta_get("schema_version"),
             "memories": mem,
             "stale_memories": stale,
+            "superseded_memories": superseded,
+            "memories_by_type": by_type,
             "attachments": att,
             "attachments_by_kind": by_kind,
             "episodes_pending": ep_pending,
@@ -556,7 +674,72 @@ impl Db {
     }
 }
 
-fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
+// ── 迁移 ────────────────────────────────────────────────────────────────
+
+/// 表里有没有这一列。
+fn has_column(conn: &Connection, table: &str, col: &str) -> bool {
+    let sql = format!("PRAGMA table_info({table})");
+    let mut stmt = match conn.prepare(&sql) {
+        Ok(s) => s,
+        Err(_) => return false,
+    };
+    let mut rows = match stmt.query([]) {
+        Ok(r) => r,
+        Err(_) => return false,
+    };
+    let mut found = false;
+    while let Some(row) = rows.next().unwrap_or(None) {
+        if let Ok(name) = row.get::<_, String>(1) {
+            if name == col {
+                found = true;
+                break;
+            }
+        }
+    }
+    found
+}
+
+/// 加列；已存在则不动。SQLite 没有 `ADD COLUMN IF NOT EXISTS`，只能自己查。
+fn ensure_column(conn: &Connection, table: &str, col: &str, decl: &str) -> Result<bool> {
+    if has_column(conn, table, col) {
+        return Ok(false);
+    }
+    conn.execute_batch(&format!("ALTER TABLE {table} ADD COLUMN {col} {decl}"))?;
+    Ok(true)
+}
+
+/// 逐版本迁移：只加列、只回填，不做破坏性操作。
+///
+/// 老库可能跳着版本升上来，所以每一步都靠「列是否存在」判断，可重复执行。
+fn migrate(conn: &Connection) -> Result<()> {
+    // ── v1：语义检索与来源分层
+    ensure_column(conn, "memory", "vector", "BLOB")?;
+    if ensure_column(conn, "memory", "source", "TEXT NOT NULL DEFAULT 'chat'")? {
+        // 老库里没有 from_episode 的都是手写/工具写入的，标 manual 比 chat 准
+        conn.execute("UPDATE memory SET source = 'manual' WHERE from_episode IS NULL", [])?;
+    }
+
+    // ── v2：溯源 / 版本链 / 语义类型 / 事件时间
+    ensure_column(conn, "memory", "superseded_by", "INTEGER")?;
+    ensure_column(conn, "memory", "supersedes", "INTEGER")?;
+    if ensure_column(conn, "memory", "from_episodes", "TEXT")? {
+        // 老的 from_episode 迁过来，溯源链从这一版开始真正写得上
+        conn.execute(
+            "UPDATE memory SET from_episodes = CAST(from_episode AS TEXT) WHERE from_episode IS NOT NULL",
+            [],
+        )?;
+    }
+    ensure_column(conn, "memory", "mtype", "TEXT NOT NULL DEFAULT 'fact'")?;
+    if ensure_column(conn, "memory", "valid_from", "TEXT")? {
+        // 老数据没有事件时间，用写入时间充数（比空着强）
+        conn.execute("UPDATE memory SET valid_from = created_at WHERE valid_from IS NULL", [])?;
+    }
+    conn.execute_batch("CREATE INDEX IF NOT EXISTS idx_mem_superseded ON memory(superseded_by);")?;
+
+    Ok(())
+}
+
+pub(crate) fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
     Ok(Memory {
         id: r.get(0)?,
         content: r.get(1)?,
@@ -567,6 +750,11 @@ fn row_to_memory(r: &rusqlite::Row) -> rusqlite::Result<Memory> {
         accessed_at: r.get(6)?,
         access_count: r.get(7)?,
         from_episode: r.get(8)?,
+        from_episodes: r.get(9)?,
+        superseded_by: r.get(10)?,
+        supersedes: r.get(11)?,
+        mtype: r.get(12)?,
+        valid_from: r.get(13)?,
         attachments: Vec::new(),
         score: None,
     })
@@ -609,4 +797,122 @@ pub fn require_db_path(root: &Path) -> Result<PathBuf> {
         return Err(anyhow!("{} 不存在，先跑一次 memory add 或 memory init", p.display()));
     }
     Ok(p)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// 每次用独立的临时目录，用完删掉。
+    fn tmp_db() -> Db {
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = std::env::temp_dir().join(format!("memory-test-{}-{}", std::process::id(), nanos));
+        Db::open(&dir).expect("open")
+    }
+
+    fn add(db: &Db, content: &str, mtype: &str) -> i64 {
+        db.memory_add(&NewMemory {
+            content,
+            tags: Some("t"),
+            importance: 3,
+            source: "chat",
+            mtype,
+            from_episodes: None,
+            valid_from: None,
+        })
+        .expect("add")
+    }
+
+    #[test]
+    fn open_is_idempotent_and_migrates() {
+        let db = tmp_db();
+        let dir = db.root.clone();
+        assert_eq!(db.meta_get("schema_version").as_deref(), Some(SCHEMA_VERSION));
+        // 重复 open 不应报错（迁移必须可重入）
+        drop(db);
+        let db2 = Db::open(&dir).expect("reopen");
+        assert_eq!(db2.meta_get("schema_version").as_deref(), Some(SCHEMA_VERSION));
+        drop(db2);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn supersede_keeps_both_versions() {
+        let db = tmp_db();
+        let old = add(&db, "我不喜欢吃苹果", "preference");
+        let new = db
+            .memory_supersede(
+                old,
+                &NewMemory {
+                    content: "以前不爱吃苹果，现在爱吃了",
+                    tags: Some("饮食"),
+                    importance: 4,
+                    source: "chat",
+                    mtype: "preference",
+                    from_episodes: Some("12,13"),
+                    valid_from: None,
+                },
+            )
+            .expect("supersede");
+
+        // 两个版本都在，链是通的
+        let chain = db.memory_chain(new).expect("chain");
+        assert_eq!(chain.len(), 2);
+        assert_eq!(chain[0].id, old);
+        assert_eq!(chain[1].id, new);
+        assert_eq!(chain[1].supersedes, Some(old));
+        assert_eq!(chain[1].from_episodes.as_deref(), Some("12,13"));
+
+        // 但检索层只看当前版本
+        assert!(db.memory_find_same("我不喜欢吃苹果").expect("find").is_none());
+        assert!(db.memory_find_same("以前不爱吃苹果，现在爱吃了")
+            .expect("find")
+            .is_some());
+        let listed = db.memory_list(10, None).expect("list");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].id, new);
+
+        let dir = db.root.clone();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn new_memory_carries_provenance() {
+        let db = tmp_db();
+        let id = db
+            .memory_add(&NewMemory {
+                content: "猫今天喝了水",
+                tags: None,
+                importance: 3,
+                source: "chat",
+                mtype: "event",
+                from_episodes: Some("454,455"),
+                valid_from: Some("2026-12-01T00:00:00Z"),
+            })
+            .expect("add");
+        let m = db.memory_get(id).expect("get").expect("some");
+        assert_eq!(m.mtype, "event");
+        assert_eq!(m.from_episodes.as_deref(), Some("454,455"));
+        assert_eq!(m.valid_from.as_deref(), Some("2026-12-01T00:00:00Z"));
+        assert!(m.superseded_by.is_none());
+
+        let dir = db.root.clone();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn forget_still_hides_from_search() {
+        let db = tmp_db();
+        let id = add(&db, "一条会被忘掉的记忆", "fact");
+        assert!(db.memory_forget(id).expect("forget"));
+        assert!(db.memory_get(id).expect("get").is_none());
+        let dir = db.root.clone();
+        drop(db);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }
