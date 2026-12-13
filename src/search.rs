@@ -20,6 +20,10 @@ pub struct Semantic<'a> {
 const HALF_LIFE_DAYS: f64 = 30.0;
 /// LIKE 预筛的候选上限（防止全表扫描太慢）
 const CANDIDATE_LIMIT: i64 = 500;
+/// 语义融合结果的最低分。和关键词阶段的 `min_score` **不同量纲**
+/// （融合分 = 0.4×关键词归一 + 0.6×余弦，天然在 0~1），
+/// 所以这里的阈值不跟着 `--min-score` 走。
+const FUSION_MIN_SCORE: f64 = 0.25;
 
 #[derive(Debug, Clone)]
 pub struct SearchOptions {
@@ -232,6 +236,10 @@ pub fn search_with(
             by_vec.truncate(50);
 
             // 把向量候选里没被关键词命中的补进来
+            //
+            // exclude / tag 必须在这里再过一遍：关键词阶段已经过滤过，
+            // 但向量通道是另一条路。漏了就会把本会话已经注入过的记忆
+            // 反复塞回上下文（而且注入会 touch 加权，越漏越稳）。
             let existing: std::collections::HashSet<i64> = hits.iter().map(|m| m.id).collect();
             let mut kw_scores: std::collections::HashMap<i64, f64> = hits
                 .iter()
@@ -240,10 +248,16 @@ pub fn search_with(
             let max_kw = kw_scores.values().cloned().fold(0.0f64, f64::max).max(1e-6);
 
             for (id, _) in &by_vec {
-                if existing.contains(id) {
+                if existing.contains(id) || exclude.contains(id) {
                     continue;
                 }
                 if let Ok(Some(m)) = db.memory_get(*id) {
+                    if let Some(ref tag) = opts.tag {
+                        let tags = m.tags.clone().unwrap_or_default();
+                        if !tags.split(',').any(|t| t.trim() == tag.as_str()) {
+                            continue;
+                        }
+                    }
                     kw_scores.insert(*id, 0.0);
                     hits.push(m);
                 }
@@ -257,7 +271,7 @@ pub fn search_with(
                 m.score = Some(0.4 * kw + 0.6 * cos);
             }
             // 过滤掉两边都很低的
-            hits.retain(|m| m.score.unwrap_or(0.0) >= 0.25);
+            hits.retain(|m| m.score.unwrap_or(0.0) >= FUSION_MIN_SCORE);
         }
     }
 
@@ -274,4 +288,46 @@ pub fn search_with(
     }
 
     Ok(hits)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tokenize_cjk_uses_bigrams() {
+        // 中文两字词必须能查到（FTS5 的 trigram 做不到这点）
+        assert_eq!(tokenize("偏好"), vec!["偏好".to_string()]);
+        assert_eq!(tokenize("配色方案"), vec!["配色", "色方", "方案"]);
+    }
+
+    #[test]
+    fn tokenize_mixed_lowercases_ascii() {
+        let t = tokenize("API 接口 base");
+        assert!(t.contains(&"api".to_string()));
+        assert!(t.contains(&"base".to_string()));
+        assert!(t.contains(&"接口".to_string()));
+    }
+
+    #[test]
+    fn tokenize_dedups() {
+        let t = tokenize("猫猫猫");
+        assert_eq!(t, vec!["猫猫".to_string()]);
+    }
+
+    #[test]
+    fn anchor_memory_never_decays() {
+        let old = "2020-01-01T00:00:00Z";
+        let now = crate::db::now_iso();
+        // importance=5 是灵魂锚点，多久没被问都一样重
+        assert_eq!(weight(5, 0, old, 1.0), weight(5, 0, &now, 1.0));
+        // 普通记忆会衰减
+        assert!(weight(3, 0, old, 1.0) < weight(3, 0, &now, 1.0));
+    }
+
+    #[test]
+    fn coverage_scales_score() {
+        let now = crate::db::now_iso();
+        assert!(weight(3, 0, &now, 1.0) > weight(3, 0, &now, 0.5));
+    }
 }
