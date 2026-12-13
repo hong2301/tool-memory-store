@@ -453,6 +453,19 @@ impl Db {
             })?)
     }
 
+    /// 把卡在 processing 太久的 episode 退回 pending。
+    ///
+    /// 整理会把整批先标 processing 防并发；如果进程中途被杀/断电，
+    /// 这批就永远卡在那儿了。`consolidated_at` 对 processing 状态
+    /// 写的是「开始处理时间」，用它判断。
+    pub fn episode_reclaim_stale(&self, minutes: i64) -> Result<usize> {
+        let n = self.conn.execute(
+            "UPDATE episode SET status = 'pending'\n               WHERE status = 'processing' AND consolidated_at < ?1",
+            params![now_iso_minus_minutes(minutes)],
+        )?;
+        Ok(n)
+    }
+
     // ── 统计 ────────────────────────────────────────────────────────────
 
     pub fn stats(&self) -> Result<serde_json::Value> {

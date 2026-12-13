@@ -17,8 +17,23 @@ use crate::db::{now_iso, same_utc_day, Db};
 
 /// 一次整理最多处理多少个 episode（防止一次跑太久）
 const EPISODE_BATCH: i64 = 20;
+/// 一次 `run` 最多连续消化多少批（每批 EPISODE_BATCH 条）
+const MAX_BATCHES_PER_RUN: usize = 10;
+/// pending 超过这个数就不再「一天一次」，改成每 BACKLOG_RETRY_SECS 拉起一次
+const BIG_BACKLOG: i64 = 200;
+/// 积压状态下的触发冷却（秒）
+const BACKLOG_RETRY_SECS: f64 = 1800.0;
 /// 单个 episode 送进模型的最大字符数（超了截断）
 const EPISODE_MAX_CHARS: usize = 12_000;
+
+/// 单次 run 的批数上限，可用 MEMORY_MAX_BATCHES 覆盖（调试/补积压时用）
+fn max_batches() -> usize {
+    std::env::var("MEMORY_MAX_BATCHES")
+        .ok()
+        .and_then(|v| v.trim().parse::<usize>().ok())
+        .filter(|n| *n > 0)
+        .unwrap_or(MAX_BATCHES_PER_RUN)
+}
 
 pub struct LlmConfig {
     pub base_url: String,
@@ -492,13 +507,53 @@ impl<'a> Dedup<'a> {
 
 /// 真正跑整理。`db` 已经被调用方打开并抢到锁。
 pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Result<usize> {
+    let mut total = 0usize;
+    let mut errors: Vec<String> = Vec::new();
+
+    // 上次整理如果被强杀，会有一批 episode 卡在 processing；超过 30 分钟就收回来
+    let _ = db.episode_reclaim_stale(30);
+
+    // 一次 run 连续消化多批，直到 pending 清空或达到上限。
+    //
+    // 原来只处理一批（EPISODE_BATCH 条）就返回，而 maybe_trigger 又限制
+    // 「一天一次」——于是每天最多消化 20 条，素材每天进来几十条，积压永远清不完。
+    for _ in 0..max_batches() {
+        match run_batch(db, cfg, dedup, verbose) {
+            Ok(Some(n)) => total += n,
+            Ok(None) => break, // pending 已空
+            Err(e) => {
+                // 出错就停：这批已退回 pending，交给 1 小时冷却再试
+                errors.push(format!("{e}"));
+                break;
+            }
+        }
+    }
+
+    let now = now_iso();
+    db.meta_set("last_attempt_at", &now)?;
+    if errors.is_empty() {
+        db.meta_set("last_consolidated_at", &now)?;
+        db.meta_set("last_error", "")?;
+    } else {
+        db.meta_set("last_error", &errors.join("; "))?;
+    }
+
+    Ok(total)
+}
+
+/// 消化一批 episode。`Ok(None)` 表示已经没有 pending 了。
+fn run_batch(
+    db: &Db,
+    cfg: &LlmConfig,
+    dedup: Option<&Dedup>,
+    verbose: bool,
+) -> Result<Option<usize>> {
     let episodes = db.episode_pending(EPISODE_BATCH)?;
     if episodes.is_empty() {
-        return Ok(0);
+        return Ok(None);
     }
 
     let mut written = 0usize;
-    let mut errors: Vec<String> = Vec::new();
     // 本批已写入的 (内容, id)，用于批内去重
     let mut batch: Vec<(String, i64)> = Vec::new();
 
@@ -510,7 +565,7 @@ pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Re
         }
     }
     if claimed.is_empty() {
-        return Ok(0);
+        return Ok(Some(0));
     }
 
     // ── 合并成一段再提炼
@@ -519,29 +574,47 @@ pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Re
     // 会把「你看到我鼠标了吗」这种一问一答也记成事实。
     // 整批拼起来才能判断哪句是结论。
     let mut combined = String::new();
+    let mut included: Vec<i64> = Vec::new();
     for ep in &episodes {
         if !claimed.contains(&ep.id) {
             continue;
         }
         let body = ep.content.trim();
         if body.is_empty() {
+            // 空内容没有信息，直接算处理过，不进 combined
+            let _ = db.episode_mark(ep.id, "consolidated");
             continue;
         }
-        if combined.chars().count() + body.chars().count() > EPISODE_MAX_CHARS {
+        let first = included.is_empty();
+        let body = if first {
+            // 第一条无论如何要进来：若这批一条都没拼进去，就会全部退回 pending、
+            // 下一轮又取到同一批 → 死循环。单条超长就截断。
+            truncate_chars(body, EPISODE_MAX_CHARS)
+        } else {
+            body.to_string()
+        };
+        // 首条不再过长度检查（已截断到上限），否则超长单条会被 break 掉、永远卡住
+        if !first && combined.chars().count() + body.chars().count() > EPISODE_MAX_CHARS {
             break;
         }
-        combined.push_str("
----
-");
-        combined.push_str(body);
+        if !combined.is_empty() {
+            combined.push_str("\n---\n");
+        }
+        combined.push_str(&body);
+        included.push(ep.id);
     }
     let combined = combined.trim().to_string();
 
-    if combined.is_empty() {
-        for id in &claimed {
-            let _ = db.episode_mark(*id, "consolidated");
+    // 被字符上限挡在 combined 外面的退回 pending，留给下一批。
+    // 原来这批不论拼没拼进去都标 consolidated，素材会被静默吞掉。
+    for id in &claimed {
+        if !included.contains(id) {
+            let _ = db.episode_mark(*id, "pending");
         }
-        return Ok(0);
+    }
+
+    if combined.is_empty() {
+        return Ok(Some(0));
     }
 
     match extract(cfg, &combined) {
@@ -660,28 +733,20 @@ pub fn run(db: &Db, cfg: &LlmConfig, dedup: Option<&Dedup>, verbose: bool) -> Re
                     eprintln!("  + #{} [{}] {}", id, importance, content);
                 }
             }
-            for id in &claimed {
+            // 只把真正拼进 combined 的标成完成（被字符上限挡住的已在上面退回 pending）
+            for id in &included {
                 let _ = db.episode_mark(*id, "consolidated");
             }
         }
         Err(e) => {
-            errors.push(format!("batch({} 条): {e}", claimed.len()));
             for id in &claimed {
                 let _ = db.episode_mark(*id, "pending");
             }
+            return Err(anyhow!("batch({} 条): {e}", claimed.len()));
         }
     }
 
-    let now = now_iso();
-    db.meta_set("last_attempt_at", &now)?;
-    if errors.is_empty() {
-        db.meta_set("last_consolidated_at", &now)?;
-        db.meta_set("last_error", "")?;
-    } else {
-        db.meta_set("last_error", &errors.join("; "))?;
-    }
-
-    Ok(written)
+    Ok(Some(written))
 }
 
 /// 懒触发：在任意命令启动时调用，必要时起后台子进程。
@@ -695,15 +760,27 @@ pub fn maybe_trigger(db: &Db, data_dir: &Path) {
         return;
     }
     // 1) 有活干吗
-    match db.pending_count() {
+    let backlog = match db.pending_count() {
         Ok(0) | Err(_) => return,
-        Ok(_) => {}
-    }
+        Ok(n) => n,
+    };
 
-    // 2) 今天整理过吗
+    // 2) 最近整理过吗
+    //
+    // 默认一天一次（零打扰）。但积压成规模后这个节奏永远清不完
+    // （一天进来几十条、一天只消化一批），所以积压超过阈值时
+    // 改成一个较短的冷却窗口，让积压能自愈。
     if let Some(last) = db.meta_get("last_consolidated_at") {
-        if !last.is_empty() && same_utc_day(&last, &now_iso()) {
-            return;
+        if !last.is_empty() {
+            let too_soon = if backlog > BIG_BACKLOG {
+                let elapsed = crate::db::parse_iso(&now_iso()) - crate::db::parse_iso(&last);
+                elapsed.as_seconds_f64() < BACKLOG_RETRY_SECS
+            } else {
+                same_utc_day(&last, &now_iso())
+            };
+            if too_soon {
+                return;
+            }
         }
     }
 
@@ -918,4 +995,43 @@ pub fn run_diary(
     }
 
     Ok(DiaryStats { extracted, written, merged, skipped })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn jaccard_identical_is_one() {
+        assert_eq!(jaccard("猫咪喜欢纸箱", "猫咪喜欢纸箱"), 1.0);
+    }
+
+    #[test]
+    fn jaccard_unrelated_is_low() {
+        assert!(jaccard("配色方案", "今天下雨") < 0.2);
+    }
+
+    #[test]
+    fn truncate_keeps_short_intact() {
+        assert_eq!(truncate_chars("短句", 10), "短句");
+    }
+
+    #[test]
+    fn truncate_marks_cut() {
+        let out = truncate_chars("一二三四五", 2);
+        assert!(out.starts_with("一二"));
+        assert!(out.contains("已截断"));
+    }
+
+    #[test]
+    fn clean_output_strips_code_fence() {
+        let got = clean_output("```json\n[\"a\"]\n```");
+        assert_eq!(got, "[\"a\"]");
+    }
+
+    #[test]
+    fn max_batches_env_override() {
+        // 只验证默认值不会因为环境变量缺失而崩
+        assert!(max_batches() >= 1);
+    }
 }
