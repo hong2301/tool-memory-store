@@ -160,11 +160,20 @@ unicode61 又会把整句中文当一个 token。LIKE + bigram 在几千到几�
 
 ```
 有 pending episode 吗？        没有 → 什么都不做
-今天已经整理过吗？            是   → 什么都不做
+积压超过 200 条吗？            否 → 今天已经整理过？  是 → 什么都不做
+                                    上次整理不到 30 分钟？是 → 什么都不做
 1 小时内失败过吗？            是   → 什么都不做
 有别的进程在整理吗？          有   → 什么都不做
 否则 → spawn 一个 detached 子进程跑整理，父进程立即返回
 ```
+
+**一次触发会连续消化多批**（每批 20 条，默认最多 10 批 = 200 条），
+直到 pending 清空或撞到上限。这条很重要：如果一次只吃一批、又限定每天一次，
+每天只消化 20 条，而素材一天能进几十条，积压就永远清不完了。
+
+积压超过 200 条时，「今天已经整理过」的规则会放宽成「30 分钟内整理过吗」，
+让堆积能自己消退；正常日常使用（几十条）仍然是每天一次。
+调 `MEMORY_MAX_BATCHES` 可以改单次跑几批。
 
 所以：白天正常用，第二天第一次调用时自动把攒下的素材整理掉。
 `query` 的检查放在**输出之后**，不影响读取结果。
@@ -204,6 +213,7 @@ memory --data .pi/memory init     # 建库 + 写一份 config.json 示例
 ```
 MEMORY_API_KEYS / MEMORY_CHAT_MODEL / MEMORY_EMBED_MODEL / MEMORY_EMBED_DIM / MEMORY_MIN_SCORE
 MEMORY_NO_AUTO=1    关掉自动触发整理
+MEMORY_MAX_BATCHES  单次整理最多消化几批（默认 10，每批 20 条）
 ```
 
 ### 火山方舟
@@ -270,6 +280,12 @@ GLM 的 embedding 要充值；火山有免费额度。
 
 防护：读到 episode 后**立刻标 `processing`**，处理完才改 `consolidated`。
 否则 LLM 调用那 2~5 秒里，另一个进程也会读到同一条 pending，导致双写重复。
+
+进程被杀/断电会让一批卡在 `processing`。所以每次整理开始前先做一次回收：
+卡住超过 30 分钟的 `processing` 退回 `pending`。
+
+合并时如果一批素材超过 12000 字符，后面的会**退回 pending** 留给下一批，
+不会跟着整批一起标成 `consolidated`——那样素材就被静默吞掉了。
 
 ## 扩展开发
 
